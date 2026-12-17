@@ -10,12 +10,18 @@ import {UniswapV2Library} from "../src/libraries/UniswapV2Library.sol";
 
 contract SimulateFlashSwap is Script {
     function run() external {
-        vm.startBroadcast();
-
+        // This is a local dry-run against mocked pools/tokens, not a transaction meant for a
+        // real chain, so it never broadcasts — vm.prank below (needed to impersonate the pair
+        // calling back into FlashLoaner) is also incompatible with an active broadcast.
         address factory = address(0xFEEF);
         MockERC20 tokenA = new MockERC20("TokenA", "TKA", 18);
         MockERC20 tokenB = new MockERC20("TokenB", "TKB", 18);
+        // `router` stands in for the venue we borrow from (e.g. Uniswap); `sellRouter` stands in
+        // for a *different*, richer-quoting venue (e.g. Aerodrome/Sushi). Selling back through
+        // the same pool you borrowed from pays the swap fee twice on one price curve and can
+        // never profit — the second venue is what makes this arbitrage instead of a demo revert.
         MockUniswapV2Router router = new MockUniswapV2Router();
+        MockUniswapV2Router sellRouter = new MockUniswapV2Router();
         FlashLoaner flashLoaner = new FlashLoaner(factory, address(router));
 
         address pair = UniswapV2Library.pairFor(factory, address(tokenA), address(tokenB));
@@ -31,16 +37,17 @@ contract SimulateFlashSwap is Script {
         uint256 profit = 500 ether;
 
         tokenB.mint(address(flashLoaner), amountBorrowed);
-        tokenA.mint(address(router), repayment + profit);
-        router.setAmountOut(address(tokenB), address(tokenA), repayment + profit);
+        tokenA.mint(address(sellRouter), repayment + profit);
+        sellRouter.setAmountOut(address(tokenB), address(tokenA), repayment + profit);
 
         vm.prank(pair);
-        flashLoaner.uniswapV2Call(msg.sender, 0, amountBorrowed, bytes("demo"));
+        flashLoaner.uniswapV2Call(
+            msg.sender, 0, amountBorrowed, abi.encode(address(sellRouter), uint256(1))
+        );
 
-        console2.log("Demo pair address", pair);
+        console2.log("Demo pair address (borrow venue)", pair);
+        console2.log("Sell venue (different pool/DEX)", address(sellRouter));
         console2.log("Repayment needed", repayment);
         console2.log("Profit captured", profit);
-
-        vm.stopBroadcast();
     }
 }

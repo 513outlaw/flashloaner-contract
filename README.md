@@ -29,8 +29,14 @@ the originating pair.
 
 ## Contracts
 
-- `FlashLoaner.sol` – Implements the `uniswapV2Call` callback, enforces the expected pair, swaps the
-  borrowed asset via a configurable router, and forwards any surplus back to the initiator.
+- `FlashLoaner.sol` – Implements the `uniswapV2Call` callback, enforces the expected pair, and
+  sells the borrowed asset on a **per-call configurable venue** before repaying the pair it
+  borrowed from. Real arbitrage requires selling somewhere *other* than the pool you borrowed
+  from: round-tripping through the same pool pays the swap fee twice on one price curve and can
+  never come out ahead. Pass `abi.encode(sellRouter, minProfit)` as the flash-swap `data` argument
+  — `sellRouter == address(0)` falls back to the router the contract was deployed with, and the
+  call reverts with `Unprofitable` if the realized profit is below `minProfit` (so a bad quote
+  costs you a revert, not a loss).
 - `UniswapV2Library.sol` – Pure/view helpers for token sorting, deterministic pair derivation, and
   swap math.
 

@@ -50,7 +50,7 @@ contract FlashLoanerTest is Test {
         router.setAmountOut(address(tokenB), address(tokenA), requiredRepayment + profit);
 
         vm.prank(pair);
-        flashLoaner.uniswapV2Call(borrower, 0, amountBorrowed, bytes("demo"));
+        flashLoaner.uniswapV2Call(borrower, 0, amountBorrowed, abi.encode(address(0), uint256(0)));
 
         assertEq(IERC20(address(tokenA)).balanceOf(pair), requiredRepayment, "pair repaid");
         assertEq(tokenA.balanceOf(borrower), profit, "borrower profits");
@@ -61,7 +61,7 @@ contract FlashLoanerTest is Test {
     function testRevertsWhenBothAmountsProvided() public {
         vm.expectRevert(FlashLoaner.InvalidAmounts.selector);
         vm.prank(pair);
-        flashLoaner.uniswapV2Call(borrower, 1 ether, 1 ether, bytes("invalid"));
+        flashLoaner.uniswapV2Call(borrower, 1 ether, 1 ether, abi.encode(address(0), uint256(0)));
     }
 
     function testRevertsForUnauthorizedPair() public {
@@ -73,7 +73,7 @@ contract FlashLoanerTest is Test {
             abi.encodeWithSelector(FlashLoaner.UnauthorizedPair.selector, address(roguePair))
         );
         vm.prank(address(roguePair));
-        flashLoaner.uniswapV2Call(borrower, fakeBorrow, 0, bytes("invalid"));
+        flashLoaner.uniswapV2Call(borrower, fakeBorrow, 0, abi.encode(address(0), uint256(0)));
     }
 
     function testRevertsWhenSwapDoesNotMeetRepayment() public {
@@ -96,7 +96,60 @@ contract FlashLoanerTest is Test {
             )
         );
         vm.prank(pair);
-        flashLoaner.uniswapV2Call(borrower, 0, amountBorrowed, bytes("shortfall"));
+        flashLoaner.uniswapV2Call(borrower, 0, amountBorrowed, abi.encode(address(0), uint256(0)));
+    }
+
+    function testRevertsWhenProfitBelowRequestedFloor() public {
+        uint256 amountBorrowed = 1_000 ether;
+        MockUniswapV2Pair(pair).updateReserves(5_000_000 ether, 10_000_000 ether);
+
+        address[] memory path = new address[](2);
+        path[0] = address(tokenB);
+        path[1] = address(tokenA);
+        uint256 requiredRepayment = UniswapV2Library.getAmountsIn(factory, amountBorrowed, path)[0];
+        uint256 profit = 5 ether;
+        uint256 minProfit = profit + 1 ether;
+
+        tokenA.mint(address(router), requiredRepayment + profit);
+        tokenB.mint(address(flashLoaner), amountBorrowed);
+        router.setAmountOut(address(tokenB), address(tokenA), requiredRepayment + profit);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(FlashLoaner.Unprofitable.selector, profit, minProfit)
+        );
+        vm.prank(pair);
+        flashLoaner.uniswapV2Call(borrower, 0, amountBorrowed, abi.encode(address(0), minProfit));
+    }
+
+    /// @notice Demonstrates the actual arbitrage mechanic: borrow from one venue (`router`,
+    /// standing in for e.g. Uniswap) and sell on a *different* venue (`otherRouter`, standing in
+    /// for e.g. Aerodrome/Sushi) that is quoting the borrowed token richer. Selling back through
+    /// the same pool you borrowed from can never profit after fees; a second, mispriced venue is
+    /// what creates real edge.
+    function testCrossVenueArbitrageCapturesProfitFromSecondRouter() public {
+        uint256 amountBorrowed = 1_000 ether;
+        MockUniswapV2Pair(pair).updateReserves(5_000_000 ether, 10_000_000 ether);
+
+        MockUniswapV2Router otherRouter = new MockUniswapV2Router();
+
+        address[] memory path = new address[](2);
+        path[0] = address(tokenB);
+        path[1] = address(tokenA);
+        uint256 requiredRepayment = UniswapV2Library.getAmountsIn(factory, amountBorrowed, path)[0];
+        uint256 profit = 42 ether;
+
+        tokenB.mint(address(flashLoaner), amountBorrowed);
+        tokenA.mint(address(otherRouter), requiredRepayment + profit);
+        otherRouter.setAmountOut(address(tokenB), address(tokenA), requiredRepayment + profit);
+
+        vm.prank(pair);
+        flashLoaner.uniswapV2Call(
+            borrower, 0, amountBorrowed, abi.encode(address(otherRouter), uint256(1))
+        );
+
+        assertEq(tokenA.balanceOf(pair), requiredRepayment, "borrow-side pair repaid");
+        assertEq(tokenA.balanceOf(borrower), profit, "borrower captured cross-venue profit");
+        assertEq(tokenA.balanceOf(address(router)), 0, "default router untouched");
     }
 
     function testFuzzUniswapCallbackSettlesLoan(
@@ -136,7 +189,14 @@ contract FlashLoanerTest is Test {
 
         vm.expectEmit(true, true, true, true);
         emit FlashLoaner.LoanExecuted(
-            pair, borrower, borrowedToken, repaymentToken, amountBorrowed, amountRequired, profit
+            pair,
+            borrower,
+            borrowedToken,
+            repaymentToken,
+            address(router),
+            amountBorrowed,
+            amountRequired,
+            profit
         );
 
         vm.prank(pair);
@@ -144,7 +204,7 @@ contract FlashLoanerTest is Test {
             borrower,
             borrowToken1 ? 0 : amountBorrowed,
             borrowToken1 ? amountBorrowed : 0,
-            bytes("fuzzed")
+            abi.encode(address(0), uint256(0))
         );
 
         assertEq(IERC20(repaymentToken).balanceOf(pair), amountRequired, "repayment sent to pair");
@@ -199,7 +259,7 @@ contract FlashLoanerTest is Test {
             borrower,
             borrowToken1 ? 0 : amountBorrowed,
             borrowToken1 ? amountBorrowed : 0,
-            bytes("shortfall fuzz")
+            abi.encode(address(0), uint256(0))
         );
     }
 }

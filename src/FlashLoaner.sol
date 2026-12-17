@@ -10,12 +10,14 @@ contract FlashLoaner {
     error UnauthorizedPair(address caller);
     error InvalidAmounts();
     error InsufficientProceeds(uint256 received, uint256 required);
+    error Unprofitable(uint256 profit, uint256 minProfit);
 
     event LoanExecuted(
         address indexed pair,
         address indexed initiator,
         address indexed borrowedToken,
         address repaymentToken,
+        address sellRouter,
         uint256 amountBorrowed,
         uint256 amountRequired,
         uint256 profit
@@ -32,7 +34,13 @@ contract FlashLoaner {
         router = IUniswapV2Router02(router_);
     }
 
-    function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata)
+    /// @notice Uniswap V2 flash-swap callback. Borrows one side of the authorized pair, sells it
+    /// on a (typically different) venue, and repays the pair with the proceeds.
+    /// @param data abi-encoded (address sellRouter, uint256 minProfit). sellRouter == address(0)
+    /// falls back to the router this contract was deployed with. Selling on a venue other than
+    /// the one borrowed from is what makes the trade arbitrage rather than a guaranteed-losing
+    /// round trip through the same pool (which pays the swap fee twice on one price curve).
+    function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data)
         external
     {
         if (amount0 != 0 && amount1 != 0) revert InvalidAmounts();
@@ -44,6 +52,8 @@ contract FlashLoaner {
             revert UnauthorizedPair(msg.sender);
         }
 
+        (address sellRouter, uint256 minProfit) = _decodeData(data);
+
         bool isBorrowingToken0 = amount0 != 0;
         uint256 amountBorrowed = isBorrowingToken0 ? amount0 : amount1;
         address borrowedToken = isBorrowingToken0 ? token0 : token1;
@@ -53,20 +63,23 @@ contract FlashLoaner {
         path[0] = borrowedToken;
         path[1] = repaymentToken;
 
-        IERC20(borrowedToken).approve(address(router), amountBorrowed);
+        IERC20(borrowedToken).approve(sellRouter, amountBorrowed);
 
         uint256 amountRequired = UniswapV2Library.getAmountsIn(factory, amountBorrowed, path)[0];
-        uint256 amountReceived = router.swapExactTokensForTokens(
-            amountBorrowed, amountRequired, path, address(this), block.timestamp + 1 hours
-        )[1];
+        uint256 amountReceived = IUniswapV2Router02(sellRouter)
+            .swapExactTokensForTokens(
+                amountBorrowed, amountRequired, path, address(this), block.timestamp + 1 hours
+            )[1];
 
         if (amountReceived < amountRequired) {
             revert InsufficientProceeds(amountReceived, amountRequired);
         }
 
+        uint256 profit = amountReceived - amountRequired;
+        if (profit < minProfit) revert Unprofitable(profit, minProfit);
+
         IERC20(repaymentToken).transfer(msg.sender, amountRequired);
 
-        uint256 profit = amountReceived - amountRequired;
         if (profit > 0) IERC20(repaymentToken).transfer(sender, profit);
 
         emit LoanExecuted(
@@ -74,9 +87,20 @@ contract FlashLoaner {
             sender,
             borrowedToken,
             repaymentToken,
+            sellRouter,
             amountBorrowed,
             amountRequired,
             profit
         );
+    }
+
+    function _decodeData(bytes calldata data)
+        private
+        view
+        returns (address sellRouter, uint256 minProfit)
+    {
+        if (data.length == 0) return (address(router), 0);
+        (sellRouter, minProfit) = abi.decode(data, (address, uint256));
+        if (sellRouter == address(0)) sellRouter = address(router);
     }
 }
