@@ -1,6 +1,7 @@
 """Exchange (CEX) vs DEX price-gap scanner. QUOTE ONLY: places no orders, sends no transactions.
 
-For each pair it reads the live order book on Binance, Coinbase, Kraken, OKX, Bybit and Gemini (each
+For each pair it reads the live order book on Binance (or Binance.US), Coinbase, Kraken, OKX, Bybit, Gemini,
+Bitstamp, Crypto.com, Bitfinex, KuCoin, Gate, MEXC, Bitget, HTX and Upbit (each
 exchange's own bids/asks, walked to your trade size, so book slippage is included), and gets the exact
 DEX output for the same size from every Ethereum pool scripts/alldex.py finds (Uniswap V2/V3/V4 all fee
 tiers, Sushi V2/V3, Pancake V2/V3, Curve, Fluid, Ekubo, Balancer ids you list). DEX numbers come from
@@ -57,9 +58,11 @@ SIZES_USD = [float(x) for x in (os.environ.get("SIZES_USD") or "1000,10000,50000
 LOOP = float(os.environ.get("LOOP_SECONDS") or 0)
 MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0.3)
 SHOW = int(os.environ.get("SHOW") or 5)
-EXCHANGES = [x.strip() for x in (os.environ.get("EXCHANGES") or "binance,coinbase,kraken,okx,bybit,gemini").split(",") if x.strip()]
+EXCHANGES = [x.strip() for x in (os.environ.get("EXCHANGES") or "binance,coinbase,kraken,okx,bybit,gemini,bitstamp,cryptocom,bitfinex,kucoin,gate,mexc,bitget,htx,upbit").split(",") if x.strip()]
 # Base-tier spot taker fees in %, from each exchange's public fee page. Set yours with TAKER_FEES.
-FEES = {"binance": 0.10, "binance.us": 0.60, "coinbase": 0.60, "kraken": 0.40, "okx": 0.10, "bybit": 0.10, "gemini": 0.40}
+FEES = {"binance": 0.10, "binance.us": 0.60, "coinbase": 0.60, "kraken": 0.40, "okx": 0.10, "bybit": 0.10, "gemini": 0.40,
+        "bitstamp": 0.40, "cryptocom": 0.50, "bitfinex": 0.20, "kucoin": 0.10, "gate": 0.10, "mexc": 0.05,
+        "bitget": 0.10, "htx": 0.20, "upbit": 0.25}
 for item in (os.environ.get("TAKER_FEES") or "").split(","):
     if "=" in item:
         k, v = item.split("=")
@@ -88,6 +91,27 @@ PAIRS = [
     (ad.CBBTC, ad.USDC, "cbBTC/USDC", {"binance": ("BTCUSDC", 0), "coinbase": ("BTC-USD", 0), "kraken": ("XBTUSDC", 0),
                                        "okx": ("BTC-USDC", 0), "bybit": ("BTCUSDC", 0), "gemini": ("btcusd", 0)}),
 ]
+# The other exchanges: symbol built from the exchange's own coin codes (BTC stands in for WBTC/cbBTC).
+# A market an exchange doesn't list just fails once and is dropped for the run.
+CODES = ["ETH/USDC", "ETH/USDT", "ETH/BTC", "BTC/USDT", "USDC/USDT", "BTC/USDC"]  # same order as PAIRS
+_BFX = {"USDT": "UST", "USDC": "UDC"}
+SYMBOL = {
+    "bitstamp": lambda b, q: (b + q).lower(),
+    "cryptocom": lambda b, q: f"{b}_{q}",
+    "bitfinex": lambda b, q: f"t{_BFX.get(b, b)}{_BFX.get(q, q)}",
+    "kucoin": lambda b, q: f"{b}-{q}",
+    "gate": lambda b, q: f"{b}_{q}",
+    "mexc": lambda b, q: f"{b}{q}",
+    "bitget": lambda b, q: f"{b}{q}",
+    "htx": lambda b, q: (b + q).lower(),
+    "upbit": lambda b, q: f"{q}-{b}" if q in ("USDT", "BTC") else None,  # Upbit quotes in KRW/USDT/BTC only
+}
+for (_, _, _, m), code in zip(PAIRS, CODES):
+    b, q = code.split("/")
+    for ex, fn in SYMBOL.items():
+        sym = fn(b, q)
+        if sym:
+            m.setdefault(ex, (sym, 0))
 STABLE_QUOTES = {ad.USDC, ad.USDT}
 log = mw.log
 
@@ -154,6 +178,45 @@ def book(ex, sym):
         d = _get(f"https://api.gemini.com/v1/book/{sym}?limit_bids=500&limit_asks=500")
         return ([(float(r["price"]), float(r["amount"])) for r in d["bids"]],
                 [(float(r["price"]), float(r["amount"])) for r in d["asks"]])
+    if ex == "bitstamp":
+        d = _get(f"https://www.bitstamp.net/api/v2/order_book/{sym}/")
+        return _f(d["bids"]), _f(d["asks"])
+    if ex == "cryptocom":
+        d = _get(f"https://api.crypto.com/exchange/v1/public/get-book?instrument_name={sym}&depth=50")
+        x = d["result"]["data"][0]
+        return _f(x["bids"]), _f(x["asks"])
+    if ex == "bitfinex":
+        d = _get(f"https://api-pub.bitfinex.com/v2/book/{sym}/P0?len=100")  # [price, count, amount]; amount<0 = ask
+        if not isinstance(d, list) or (d and not isinstance(d[0], list)):
+            raise RuntimeError(str(d)[:60])
+        return ([(float(p), float(a)) for p, c, a in d if a > 0],
+                [(float(p), -float(a)) for p, c, a in d if a < 0])
+    if ex == "kucoin":
+        d = _get(f"https://api.kucoin.com/api/v1/market/orderbook/level2_100?symbol={sym}")
+        if d.get("code") != "200000" or not d.get("data"):
+            raise RuntimeError(d.get("msg") or "no market")
+        return _f(d["data"]["bids"] or []), _f(d["data"]["asks"] or [])
+    if ex == "gate":
+        d = _get(f"https://api.gateio.ws/api/v4/spot/order_book?currency_pair={sym}&limit=100")
+        return _f(d["bids"]), _f(d["asks"])
+    if ex == "mexc":
+        d = _get(f"https://api.mexc.com/api/v3/depth?symbol={sym}&limit=1000")
+        return _f(d["bids"]), _f(d["asks"])
+    if ex == "bitget":
+        d = _get(f"https://api.bitget.com/api/v2/spot/market/orderbook?symbol={sym}&type=step0&limit=150")
+        if d.get("code") != "00000":
+            raise RuntimeError(d.get("msg"))
+        return _f(d["data"]["bids"]), _f(d["data"]["asks"])
+    if ex == "htx":
+        d = _get(f"https://api.huobi.pro/market/depth?symbol={sym}&type=step0")
+        if d.get("status") != "ok":
+            raise RuntimeError(d.get("err-msg"))
+        return _f(d["tick"]["bids"]), _f(d["tick"]["asks"])
+    if ex == "upbit":
+        d = _get(f"https://api.upbit.com/v1/orderbook?markets={sym}")
+        u = d[0]["orderbook_units"]
+        return ([(float(x["bid_price"]), float(x["bid_size"])) for x in u],
+                [(float(x["ask_price"]), float(x["ask_size"])) for x in u])
     raise ValueError(ex)
 
 
@@ -186,9 +249,12 @@ def buy_with_quote(asks, quote):
     return None
 
 
+FAILS, NO_MARKET = {}, set()
+
+
 def fetch_books():
     jobs = [(i, ex, sym, inv) for i, (_, _, _, m) in enumerate(PAIRS) for ex, (sym, inv) in m.items()
-            if ex in EXCHANGES and ex not in BLOCKED]
+            if ex in EXCHANGES and ex not in BLOCKED and (ex, sym) not in NO_MARKET]
 
     def one(j):
         i, ex, sym, inv = j
@@ -211,9 +277,15 @@ def fetch_books():
     with ThreadPoolExecutor(max_workers=16) as pool:
         for i, ex, sym, bk, err in pool.map(one, jobs):
             if bk:
+                FAILS.pop((ex, sym), None)
                 out[(i, ex)] = (sym,) + bk
             elif ex not in BLOCKED:
-                log(f"  {ex} {sym}: no book ({err})")
+                FAILS[(ex, sym)] = FAILS.get((ex, sym), 0) + 1
+                if FAILS[(ex, sym)] >= 3 or "HTTP 400" in err or "HTTP 404" in err:
+                    NO_MARKET.add((ex, sym))
+                    log(f"  {ex} {sym}: no book ({err}), dropped for this run")
+                else:
+                    log(f"  {ex} {sym}: no book ({err})")
     for ex in BLOCKED.keys() - before.keys():
         log(f"  {ex}: blocks this server ({BLOCKED[ex]}), skipped from now on")
     return out
