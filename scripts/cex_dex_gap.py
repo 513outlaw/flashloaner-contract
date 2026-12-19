@@ -24,13 +24,16 @@ Settings (env):
   SIZES_USD      trade sizes in dollars              default 1000,10000,50000
   LOOP_SECONDS   repeat every N seconds, 0 = once    default 0
   EXCHANGES      which exchanges                     default binance,coinbase,kraken,okx,bybit,gemini
+                 (binance.com answers 451 in the US: it switches to Binance.US by itself; an exchange
+                 that blocks your server with 403/451 is skipped after the first try)
+  QUOTES_PER_CALL  DEX quotes packed into one eth_call   default 25 (lower it if your node complains)
   TAKER_FEES     your taker fee %, e.g. binance=0.075,okx=0.08   (defaults below = base tier, check yours)
   MIN_NET_PCT    rows at/above this are marked GO   default 0.3
   SHOW           rows printed per pair and size      default 5
   POOLS_FILE     reuse a pools_found.json written by all_dex_watcher.py instead of discovering again
 Each run also appends every row to cex_dex_gaps.csv.
 """
-import csv, json, os, sys, time, urllib.request
+import csv, json, os, sys, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -41,9 +44,14 @@ import alldex as ad  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE = "0x00000000000000000000000000000000c0ffee01"  # MultiTokenArb code is placed here for the eth_call only
 FROM = "0x000000000000000000000000000000000000dEaD"
+LENS = "0x00000000000000000000000000000000c0ffee02"  # QuoteLens: runs many quotes in one eth_call
 with open(os.path.join(HERE, "MultiTokenArb.runtime.hex")) as f:
     RUNTIME = "0x" + f.read().strip()
-OVERRIDE = {FAKE: {"code": RUNTIME}}
+with open(os.path.join(HERE, "QuoteLens.runtime.hex")) as f:
+    LENS_CODE = "0x" + f.read().strip()
+OVERRIDE = {FAKE: {"code": RUNTIME}, LENS: {"code": LENS_CODE}}
+QUOTES_PER_CALL = int(os.environ.get("QUOTES_PER_CALL") or 25)
+S_RUN = ad.keccak(text="run(address,bytes[])")[:4]
 
 SIZES_USD = [float(x) for x in (os.environ.get("SIZES_USD") or "1000,10000,50000").split(",") if x.strip()]
 LOOP = float(os.environ.get("LOOP_SECONDS") or 0)
@@ -51,7 +59,7 @@ MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0.3)
 SHOW = int(os.environ.get("SHOW") or 5)
 EXCHANGES = [x.strip() for x in (os.environ.get("EXCHANGES") or "binance,coinbase,kraken,okx,bybit,gemini").split(",") if x.strip()]
 # Base-tier spot taker fees in %, from each exchange's public fee page. Set yours with TAKER_FEES.
-FEES = {"binance": 0.10, "coinbase": 0.60, "kraken": 0.40, "okx": 0.10, "bybit": 0.10, "gemini": 0.40}
+FEES = {"binance": 0.10, "binance.us": 0.60, "coinbase": 0.60, "kraken": 0.40, "okx": 0.10, "bybit": 0.10, "gemini": 0.40}
 for item in (os.environ.get("TAKER_FEES") or "").split(","):
     if "=" in item:
         k, v = item.split("=")
@@ -85,9 +93,26 @@ log = mw.log
 
 
 # ------------------------------------------------------------------ exchange order books
+BLOCKED = {}  # exchange -> reason; an exchange that geo-blocks this server is skipped from then on
+BINANCE_HOST = ["api.binance.com"]
+
+
 def _get(url):
     req = urllib.request.Request(url, headers={"User-Agent": "cex-dex-gap", "Accept": "application/json"})
     return json.load(urllib.request.urlopen(req, timeout=8))
+
+
+def rpc(method, params, tries=4):
+    """JSON-RPC with retry/backoff, so one 503 or rate limit does not kill the round."""
+    for k in range(tries):
+        try:
+            return mw.rpc(method, params)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            if k == tries - 1:
+                raise
+            time.sleep(0.5 * 2 ** k)
+        except RuntimeError as e:  # JSON-RPC error object: return it so the caller can read revert data
+            return {"error": e.args[0] if e.args else {}}
 
 
 def _f(rows):
@@ -97,7 +122,14 @@ def _f(rows):
 def book(ex, sym):
     """(bids high->low, asks low->high) as [(price, base_size)], straight from the exchange."""
     if ex == "binance":
-        d = _get(f"https://api.binance.com/api/v3/depth?symbol={sym}&limit=1000")
+        try:
+            d = _get(f"https://{BINANCE_HOST[0]}/api/v3/depth?symbol={sym}&limit=1000")
+        except urllib.error.HTTPError as e:
+            if e.code != 451 or BINANCE_HOST[0] == "api.binance.us":
+                raise
+            BINANCE_HOST[0] = "api.binance.us"  # US server: binance.com answers 451, use Binance.US
+            log("  binance.com is blocked here (451); using Binance.US books and its fee instead")
+            d = _get(f"https://api.binance.us/api/v3/depth?symbol={sym}&limit=1000")
         return _f(d["bids"]), _f(d["asks"])
     if ex == "coinbase":
         d = _get(f"https://api.exchange.coinbase.com/products/{sym}/book?level=2")
@@ -155,7 +187,8 @@ def buy_with_quote(asks, quote):
 
 
 def fetch_books():
-    jobs = [(i, ex, sym, inv) for i, (_, _, _, m) in enumerate(PAIRS) for ex, (sym, inv) in m.items() if ex in EXCHANGES]
+    jobs = [(i, ex, sym, inv) for i, (_, _, _, m) in enumerate(PAIRS) for ex, (sym, inv) in m.items()
+            if ex in EXCHANGES and ex not in BLOCKED]
 
     def one(j):
         i, ex, sym, inv = j
@@ -166,27 +199,55 @@ def fetch_books():
             if not b or not a:
                 raise RuntimeError("empty book")
             return i, ex, sym, (b, a, time.time()), None
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 451) and not (ex == "binance" and BINANCE_HOST[0] != "api.binance.us"):
+                BLOCKED[ex] = f"HTTP {e.code}"
+            return i, ex, sym, None, f"HTTP {e.code}"
         except Exception as e:  # noqa: BLE001
             return i, ex, sym, None, str(e)[:80]
 
     out = {}
+    before = dict(BLOCKED)
     with ThreadPoolExecutor(max_workers=16) as pool:
         for i, ex, sym, bk, err in pool.map(one, jobs):
             if bk:
                 out[(i, ex)] = (sym,) + bk
-            else:
+            elif ex not in BLOCKED:
                 log(f"  {ex} {sym}: no book ({err})")
+    for ex in BLOCKED.keys() - before.keys():
+        log(f"  {ex}: blocks this server ({BLOCKED[ex]}), skipped from now on")
     return out
+
+
+def ex_name(ex):
+    return "binance.us" if ex == "binance" and BINANCE_HOST[0] == "api.binance.us" else ex
+
+
+def fee_of(ex):
+    return FEES.get(ex_name(ex), 0) / 100
 
 
 # ------------------------------------------------------------------ DEX quotes (eth_call + state override)
 def dex_out(venue_amounts, tag):
     """venue_amounts = [(venue, token_in, token_out, amount_in)] -> list of amount_out (None if pool failed)."""
-    calls = [("eth_call", [{"from": FROM, "to": FAKE, "data": ad.quote_data(t_in, amt, [v.step(t_in, t_out)])}, tag, OVERRIDE])
-             for v, t_in, t_out, amt in venue_amounts]
+    datas = [bytes.fromhex(ad.quote_data(t_in, amt, [v.step(t_in, t_out)])[2:]) for v, t_in, t_out, amt in venue_amounts]
+    revs = []
+    for k in range(0, len(datas), QUOTES_PER_CALL):
+        part = datas[k:k + QUOTES_PER_CALL]
+        call = {"from": FROM, "to": LENS, "gas": hex(30_000_000),
+                "data": "0x" + (S_RUN + ad.encode(["address", "bytes[]"], [FAKE, part])).hex()}
+        try:
+            r = rpc("eth_call", [call, tag, OVERRIDE])
+        except Exception as e:  # noqa: BLE001
+            r = {"error": {"message": str(e)}}
+        if isinstance(r, str):
+            revs.extend("0x" + x.hex() for x in ad.decode(["bytes[]"], bytes.fromhex(r[2:]))[0])
+        else:
+            log(f"  DEX quotes {k}-{k + len(part)} failed: {str(r.get('error'))[:120]}")
+            revs.extend([None] * len(part))
     outs = []
-    for (v, t_in, t_out, amt), r in zip(venue_amounts, mw.batch(calls) if calls else []):
-        q = ad.decode_quote(mw.revert_data(r))
+    for (v, t_in, t_out, amt), d in zip(venue_amounts, revs):
+        q = ad.decode_quote(d)
         outs.append(q[t_out] if q and q.get(t_out, 0) > 0 else None)
     return outs
 
@@ -230,9 +291,9 @@ def usd_prices(books):
 
 
 def scan(venues, dec, writer):
-    bn = int(mw.rpc("eth_blockNumber", []), 16)
+    bn = int(rpc("eth_blockNumber", []), 16)
     tag = hex(bn)
-    gas_price = int(mw.rpc("eth_gasPrice", []), 16)
+    gas_price = int(rpc("eth_gasPrice", []), 16)
     t0 = time.time()
     books = fetch_books()
     usd = usd_prices(books)
@@ -259,7 +320,7 @@ def scan(venues, dec, writer):
                 got = buy_with_quote(asks, q_amt)
                 if got is None:
                     continue
-                base_amt = got * (1 - FEES.get(ex, 0) / 100)
+                base_amt = got * (1 - fee_of(ex))
                 for v in vs:
                     reqs.append((v, base, quote, int(base_amt * 10 ** db)))
                     meta.append(("B", s, ex, v, q_amt, base_amt))
@@ -273,7 +334,7 @@ def scan(venues, dec, writer):
             if d == "A":
                 base_got = out / 10 ** db
                 for ex, (sym, bids, asks, ts) in exs:
-                    fee = FEES.get(ex, 0) / 100
+                    fee = fee_of(ex)
                     proceeds = sell_base(bids, base_got)
                     if proceeds is None:
                         continue
@@ -284,7 +345,7 @@ def scan(venues, dec, writer):
             else:
                 sym, bids, asks, ts = dict(exs)[ex_b]
                 end_q = out / 10 ** dq
-                fee = FEES.get(ex_b, 0) / 100
+                fee = fee_of(ex_b)
                 rows.append(dict(dir="B", size=s, ex=ex_b, sym=sym, ts=ts, v=v, start_q=q_amt, end_q=end_q,
                                  dex_px=end_q / base_amt, cex_px=q_amt / (base_amt / (1 - fee)),
                                  cex_fee=q_amt * fee * usd[quote], gas=gas_usd))
@@ -304,15 +365,15 @@ def scan(venues, dec, writer):
                 go = "GO " if r["pct"] >= MIN_NET_PCT else "   "
                 stale = "  STALE BOOK" if r["age"] > STALE_SECONDS else ""
                 dex_txt = f"{r['v'].where()} {ccy}{r['dex_px']:,.6g}{unit}"
-                cex_txt = f"{r['ex'].capitalize()} {r['sym']} {ccy}{r['cex_px']:,.6g}{unit}"
+                cex_txt = f"{ex_name(r['ex']).capitalize()} {r['sym']} {ccy}{r['cex_px']:,.6g}{unit}"
                 if r["dir"] == "A":
                     route = f"BUY on {dex_txt}  ->  SELL on {cex_txt}"
                 else:
                     route = f"BUY on {cex_txt}  ->  SELL on {dex_txt}"
                 log(f"{go}net ${r['net']:+,.2f} ({r['pct']:+.3f}%)  {route}  "
-                    f"[{r['ex']} fee ${r['cex_fee']:.2f}, gas ${r['gas']:.2f}, DEX fee+slippage inside quote]{stale}")
+                    f"[{ex_name(r['ex'])} fee ${r['cex_fee']:.2f}, gas ${r['gas']:.2f}, DEX fee+slippage inside quote]{stale}")
             for r in rs:
-                writer.writerow([stamp, bn, label, s, r["dir"], r["ex"], r["sym"], r["v"].name, r["v"].pool,
+                writer.writerow([stamp, bn, label, s, r["dir"], ex_name(r["ex"]), r["sym"], r["v"].name, r["v"].pool,
                                  "0x" + r["v"].config.hex(), f"{r['dex_px']:.10g}", f"{r['cex_px']:.10g}",
                                  f"{r['cex_fee']:.4f}", f"{r['gas']:.4f}", f"{r['net']:.4f}", f"{r['pct']:.5f}",
                                  f"{r['age']:.2f}"])
