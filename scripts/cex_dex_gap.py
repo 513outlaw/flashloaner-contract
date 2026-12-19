@@ -1,7 +1,8 @@
 """Exchange (CEX) vs DEX price-gap scanner. QUOTE ONLY: places no orders, sends no transactions.
 
 For each pair it reads the live order book on Binance (or Binance.US), Coinbase, Kraken, OKX, Bybit, Gemini,
-Bitstamp, Crypto.com, Bitfinex, KuCoin, Gate, MEXC, Bitget, HTX and Upbit (each
+Bitstamp, Crypto.com, Bitfinex, KuCoin, Gate, MEXC, Bitget, HTX, Upbit, Backpack, BingX, Bitrue, BitMart,
+BTC Markets, Foxbit, NDAX, Lambdaplex, Hyperliquid spot and Lighter spot (each
 exchange's own bids/asks, walked to your trade size, so book slippage is included), and gets the exact
 DEX output for the same size from every Ethereum pool scripts/alldex.py finds (Uniswap V2/V3/V4 all fee
 tiers, Sushi V2/V3, Pancake V2/V3, Curve, Fluid, Ekubo, Balancer ids you list). DEX numbers come from
@@ -24,11 +25,14 @@ Run (your own server, your own node; nothing secret is stored in the repo):
 Settings (env):
   SIZES_USD      trade sizes in dollars              default 1000,10000,50000
   LOOP_SECONDS   repeat every N seconds, 0 = once    default 0
-  EXCHANGES      which exchanges                     default binance,coinbase,kraken,okx,bybit,gemini
+  EXCHANGES      which exchanges                     default: all of them (see EXCHANGES below)
                  (binance.com answers 451 in the US: it switches to Binance.US by itself; an exchange
                  that blocks your server with 403/451 is skipped after the first try)
   QUOTES_PER_CALL  DEX quotes packed into one eth_call   default 25 (lower it if your node complains)
   TAKER_FEES     your taker fee %, e.g. binance=0.075,okx=0.08   (defaults below = base tier, check yours)
+Not added from Hummingbot's list: Dexalot (order book only over websocket), XRP Ledger (only IOU tokens, not
+the ETH/BTC/USDC/USDT these pairs use), Derive (API gives top-of-book only), Aevo (no public spot book found),
+and the perps-only venues (dYdX, GRVT, Pacifica, Evedex, Decibel, Architect, Kalshi).
   MIN_NET_PCT    rows at/above this are marked GO   default 0.3
   SHOW           rows printed per pair and size      default 5
   POOLS_FILE     reuse a pools_found.json written by all_dex_watcher.py instead of discovering again
@@ -58,11 +62,22 @@ SIZES_USD = [float(x) for x in (os.environ.get("SIZES_USD") or "1000,10000,50000
 LOOP = float(os.environ.get("LOOP_SECONDS") or 0)
 MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0.3)
 SHOW = int(os.environ.get("SHOW") or 5)
-EXCHANGES = [x.strip() for x in (os.environ.get("EXCHANGES") or "binance,coinbase,kraken,okx,bybit,gemini,bitstamp,cryptocom,bitfinex,kucoin,gate,mexc,bitget,htx,upbit").split(",") if x.strip()]
+ALL_EXCHANGES = ("binance,coinbase,kraken,okx,bybit,gemini,bitstamp,cryptocom,bitfinex,kucoin,gate,mexc,bitget,htx,upbit,"
+                 "backpack,bingx,bitrue,bitmart,btcmarkets,foxbit,ndax,lambdaplex,hyperliquid,lighter")
+EXCHANGES = [x.strip() for x in (os.environ.get("EXCHANGES") or ALL_EXCHANGES).split(",") if x.strip()]
 # Base-tier spot taker fees in %, from each exchange's public fee page. Set yours with TAKER_FEES.
 FEES = {"binance": 0.10, "binance.us": 0.60, "coinbase": 0.60, "kraken": 0.40, "okx": 0.10, "bybit": 0.10, "gemini": 0.40,
         "bitstamp": 0.40, "cryptocom": 0.50, "bitfinex": 0.20, "kucoin": 0.10, "gate": 0.10, "mexc": 0.05,
-        "bitget": 0.10, "htx": 0.20, "upbit": 0.25}
+        "bitget": 0.10, "htx": 0.20, "upbit": 0.25,
+        # Hummingbot list additions. Sources: Backpack/BingX fee pages (tier 1 / VIP0 0.10%), Bitrue 0.098% and
+        # NDAX 0.20% (Hummingbot's defaults), BitMart 0.25%, Foxbit 0.15%, Lambdaplex 0.25% (Hummingbot default),
+        # Hyperliquid spot 0.070% base tier, Lighter spot 0% (its own API reports taker_fee 0.0000),
+        # BTC Markets 0.85% lowest tier (ETH-BTC is 0.20%, see FEE_SYM).
+        "backpack": 0.10, "bingx": 0.10, "bitrue": 0.098, "bitmart": 0.25, "btcmarkets": 0.85, "foxbit": 0.15,
+        "ndax": 0.20, "lambdaplex": 0.25, "hyperliquid": 0.070, "lighter": 0.0}
+# Fees that differ by market on the same exchange.
+FEE_SYM = {("btcmarkets", "ETH-BTC"): 0.20,  # BTC Markets: BTC-quoted markets are a flat 0.2% taker
+           ("hyperliquid", "USDT0/USDC"): 0.014}  # Hyperliquid: stable/stable pairs pay 80% less
 for item in (os.environ.get("TAKER_FEES") or "").split(","):
     if "=" in item:
         k, v = item.split("=")
@@ -105,13 +120,66 @@ SYMBOL = {
     "bitget": lambda b, q: f"{b}{q}",
     "htx": lambda b, q: (b + q).lower(),
     "upbit": lambda b, q: f"{q}-{b}" if q in ("USDT", "BTC") else None,  # Upbit quotes in KRW/USDT/BTC only
+    "backpack": lambda b, q: f"{b}_{q}",
+    "bingx": lambda b, q: f"{b}-{q}",
+    "bitrue": lambda b, q: f"{b}{q}",
+    "bitmart": lambda b, q: f"{b}_{q}",
+    "btcmarkets": lambda b, q: f"{b}-{q}" if q in ("USDT", "BTC") else None,  # AUD/USDT/BTC quotes only
+    "foxbit": lambda b, q: (b + q).lower(),
 }
+# These exchanges use their own market ids; they are looked up from the exchange at start (resolve_markets).
+DYNAMIC = ("ndax", "lambdaplex", "hyperliquid", "lighter")
 for (_, _, _, m), code in zip(PAIRS, CODES):
     b, q = code.split("/")
     for ex, fn in SYMBOL.items():
         sym = fn(b, q)
         if sym:
             m.setdefault(ex, (sym, 0))
+
+
+def resolve_markets():
+    """Ask NDAX, Lambdaplex, Hyperliquid and Lighter which markets they list, and add the ones that match.
+    Hyperliquid spot lists ETH/BTC as UETH/UBTC (Unit-bridged) and USDT as USDT0; USDT0/USDC is flipped."""
+    want = [e for e in DYNAMIC if e in EXCHANGES]
+    for ex in want:
+        try:
+            found = {}
+            if ex == "ndax":
+                for x in _get("https://api.ndax.io:8443/AP/GetInstruments?OMSId=1"):
+                    found[(x["Product1Symbol"].upper(), x["Product2Symbol"].upper())] = (str(x["InstrumentId"]), x["Symbol"])
+            elif ex == "lambdaplex":
+                for x in _get("https://api.lambdaplex.io/api/v1/exchangeInfo")["symbols"]:
+                    found[(x["baseAsset"].upper(), x["quoteAsset"].upper())] = (x["symbol"], x["symbol"])
+            elif ex == "hyperliquid":
+                d = _post("https://api.hyperliquid.xyz/info", {"type": "spotMeta"})
+                names = {t["index"]: t["name"] for t in d["tokens"]}
+                alias = {"UETH": "ETH", "UBTC": "BTC", "USDT0": "USDT"}
+                for u in d["universe"]:
+                    b, q = (names.get(i, "") for i in u["tokens"])
+                    found[(alias.get(b, b), alias.get(q, q))] = (u["name"], f"{b}/{q}")
+            elif ex == "lighter":
+                for x in _get("https://mainnet.zklighter.elliot.ai/api/v1/orderBooks")["order_books"]:
+                    if x.get("market_type") == "spot" and x.get("status") == "active" and "/" in x["symbol"]:
+                        b, q = x["symbol"].upper().split("/")
+                        found[(b, q)] = (str(x["market_id"]), x["symbol"])
+            n = 0
+            for (_, _, _, m), code in zip(PAIRS, CODES):
+                b, q = code.split("/")
+                if (b, q) in found:
+                    m[ex] = (found[(b, q)], 0)
+                    n += 1
+                elif (q, b) in found:
+                    m[ex] = (found[(q, b)], 1)
+                    n += 1
+            log(f"{ex}: {n} of our pairs listed")
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 451):
+                BLOCKED[ex] = f"HTTP {e.code}"
+                log(f"  {ex}: blocks this server (HTTP {e.code}), skipped")
+            else:
+                log(f"  {ex}: market list failed (HTTP {e.code}), skipped")
+        except Exception as e:  # noqa: BLE001
+            log(f"  {ex}: market list failed ({str(e)[:80]}), skipped")
 STABLE_QUOTES = {ad.USDC, ad.USDT}
 log = mw.log
 
@@ -123,6 +191,12 @@ BINANCE_HOST = ["api.binance.com"]
 
 def _get(url):
     req = urllib.request.Request(url, headers={"User-Agent": "cex-dex-gap", "Accept": "application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=8))
+
+
+def _post(url, body):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"User-Agent": "cex-dex-gap", "Content-Type": "application/json"})
     return json.load(urllib.request.urlopen(req, timeout=8))
 
 
@@ -217,7 +291,52 @@ def book(ex, sym):
         u = d[0]["orderbook_units"]
         return ([(float(x["bid_price"]), float(x["bid_size"])) for x in u],
                 [(float(x["ask_price"]), float(x["ask_size"])) for x in u])
+    if ex == "backpack":
+        d = _get(f"https://api.backpack.exchange/api/v1/depth?symbol={sym}")
+        return _f(d["bids"]), _f(d["asks"])
+    if ex == "bingx":
+        d = _get(f"https://open-api.bingx.com/openApi/spot/v1/market/depth?symbol={sym}&limit=100")
+        if d.get("code") != 0:
+            raise RuntimeError(d.get("msg") or "no market")
+        return _f(d["data"]["bids"]), _f(d["data"]["asks"])
+    if ex == "bitrue":
+        d = _get(f"https://openapi.bitrue.com/api/v1/depth?symbol={sym}&limit=100")
+        if "bids" not in d:
+            raise RuntimeError(d.get("msg") or "no market")
+        return _f(r[:2] for r in d["bids"]), _f(r[:2] for r in d["asks"])
+    if ex == "bitmart":
+        d = _get(f"https://api-cloud.bitmart.com/spot/quotation/v3/books?symbol={sym}&limit=50")
+        if d.get("code") != 1000:
+            raise RuntimeError(d.get("message") or "no market")
+        return _f(d["data"]["bids"]), _f(d["data"]["asks"])
+    if ex == "btcmarkets":
+        d = _get(f"https://api.btcmarkets.net/v3/markets/{sym}/orderbook?level=2")
+        return _f(d["bids"]), _f(d["asks"])
+    if ex == "foxbit":
+        d = _get(f"https://api.foxbit.com.br/rest/v3/markets/{sym}/orderbook?depth=100")
+        return _f(d["bids"]), _f(d["asks"])
+    mid_, name = sym  # dynamic markets: (exchange's id, readable name)
+    if ex == "ndax":
+        d = _get(f"https://api.ndax.io:8443/AP/GetL2Snapshot?OMSId=1&InstrumentId={mid_}&Depth=200")
+        # each level: [..., 6 price, 7 pair, 8 quantity, 9 side (0 bid, 1 ask)]
+        return ([(float(r[6]), float(r[8])) for r in d if r[9] == 0],
+                [(float(r[6]), float(r[8])) for r in d if r[9] == 1])
+    if ex == "lambdaplex":
+        d = _get(f"https://api.lambdaplex.io/api/v1/depth?symbol={mid_}&limit=100")
+        return _f(d["bids"]), _f(d["asks"])
+    if ex == "hyperliquid":
+        d = _post("https://api.hyperliquid.xyz/info", {"type": "l2Book", "coin": mid_})
+        return ([(float(x["px"]), float(x["sz"])) for x in d["levels"][0]],
+                [(float(x["px"]), float(x["sz"])) for x in d["levels"][1]])
+    if ex == "lighter":
+        d = _get(f"https://mainnet.zklighter.elliot.ai/api/v1/orderBookOrders?market_id={mid_}&limit=250")
+        return ([(float(x["price"]), float(x["remaining_base_amount"])) for x in d["bids"]],
+                [(float(x["price"]), float(x["remaining_base_amount"])) for x in d["asks"]])
     raise ValueError(ex)
+
+
+def sym_name(sym):
+    return sym[1] if isinstance(sym, tuple) else sym
 
 
 def flip(bids, asks):
@@ -260,6 +379,9 @@ def fetch_books():
         i, ex, sym, inv = j
         try:
             b, a = book(ex, sym)
+            # Some APIs list bids low->high (e.g. Backpack) or asks high->low: put every book in the same order.
+            b = sorted((x for x in b if x[1] > 0), key=lambda x: -x[0])
+            a = sorted((x for x in a if x[1] > 0), key=lambda x: x[0])
             if inv:
                 b, a = flip(b, a)
             if not b or not a:
@@ -278,14 +400,14 @@ def fetch_books():
         for i, ex, sym, bk, err in pool.map(one, jobs):
             if bk:
                 FAILS.pop((ex, sym), None)
-                out[(i, ex)] = (sym,) + bk
+                out[(i, ex)] = (sym_name(sym),) + bk
             elif ex not in BLOCKED:
                 FAILS[(ex, sym)] = FAILS.get((ex, sym), 0) + 1
                 if FAILS[(ex, sym)] >= 3 or "HTTP 400" in err or "HTTP 404" in err:
                     NO_MARKET.add((ex, sym))
-                    log(f"  {ex} {sym}: no book ({err}), dropped for this run")
+                    log(f"  {ex} {sym_name(sym)}: no book ({err}), dropped for this run")
                 else:
-                    log(f"  {ex} {sym}: no book ({err})")
+                    log(f"  {ex} {sym_name(sym)}: no book ({err})")
     for ex in BLOCKED.keys() - before.keys():
         log(f"  {ex}: blocks this server ({BLOCKED[ex]}), skipped from now on")
     return out
@@ -295,8 +417,9 @@ def ex_name(ex):
     return "binance.us" if ex == "binance" and BINANCE_HOST[0] == "api.binance.us" else ex
 
 
-def fee_of(ex):
-    return FEES.get(ex_name(ex), 0) / 100
+def fee_of(ex, sym=None):
+    k = (ex_name(ex), sym_name(sym) if sym is not None else None)
+    return (FEE_SYM[k] if k in FEE_SYM else FEES.get(ex_name(ex), 0)) / 100
 
 
 # ------------------------------------------------------------------ DEX quotes (eth_call + state override)
@@ -392,7 +515,7 @@ def scan(venues, dec, writer):
                 got = buy_with_quote(asks, q_amt)
                 if got is None:
                     continue
-                base_amt = got * (1 - fee_of(ex))
+                base_amt = got * (1 - fee_of(ex, sym))
                 for v in vs:
                     reqs.append((v, base, quote, int(base_amt * 10 ** db)))
                     meta.append(("B", s, ex, v, q_amt, base_amt))
@@ -406,7 +529,7 @@ def scan(venues, dec, writer):
             if d == "A":
                 base_got = out / 10 ** db
                 for ex, (sym, bids, asks, ts) in exs:
-                    fee = fee_of(ex)
+                    fee = fee_of(ex, sym)
                     proceeds = sell_base(bids, base_got)
                     if proceeds is None:
                         continue
@@ -417,7 +540,7 @@ def scan(venues, dec, writer):
             else:
                 sym, bids, asks, ts = dict(exs)[ex_b]
                 end_q = out / 10 ** dq
-                fee = fee_of(ex_b)
+                fee = fee_of(ex_b, sym)
                 rows.append(dict(dir="B", size=s, ex=ex_b, sym=sym, ts=ts, v=v, start_q=q_amt, end_q=end_q,
                                  dex_px=end_q / base_amt, cex_px=q_amt / (base_amt / (1 - fee)),
                                  cex_fee=q_amt * fee * usd[quote], gas=gas_usd))
@@ -453,6 +576,7 @@ def scan(venues, dec, writer):
 
 
 def main():
+    resolve_markets()
     tokens = sorted({t for b, q, *_ in PAIRS for t in (b, q)})
     dec = decimals(tokens)
     venues = load_venues()
