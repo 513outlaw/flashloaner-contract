@@ -1,0 +1,345 @@
+"""Exchange (CEX) vs DEX price-gap scanner. QUOTE ONLY: places no orders, sends no transactions.
+
+For each pair it reads the live order book on Binance, Coinbase, Kraken, OKX, Bybit and Gemini (each
+exchange's own bids/asks, walked to your trade size, so book slippage is included), and gets the exact
+DEX output for the same size from every Ethereum pool scripts/alldex.py finds (Uniswap V2/V3/V4 all fee
+tiers, Sushi V2/V3, Pancake V2/V3, Curve, Fluid, Ekubo, Balancer ids you list). DEX numbers come from
+MultiTokenArb.quote() run with eth_call + state override, so nothing needs to be deployed, and the pool fee
+and pool slippage are already inside the amount the pool returns.
+
+Both directions, for every exchange x every pool x every size:
+  A. BUY on the DEX pool, SELL on the exchange (hit its bids, pay its taker fee)
+  B. BUY on the exchange (lift its asks, pay its taker fee), SELL on the DEX pool
+  net = what you end with - what you started with - DEX gas.  Not included: deposit/withdraw fees and
+  the time to move coins between the exchange and your wallet.
+
+IMPORTANT: a flash loan cannot reach an exchange. To trade a gap you need your own coins already sitting
+on BOTH sides (quote token in your wallet + base coin on the exchange, or the other way round).
+
+Run (your own server, your own node; nothing secret is stored in the repo):
+  export RPC_URL=https://your-node            # needs eth_call with state override (geth/reth/erigon/QuickNode ok)
+  python3 scripts/cex_dex_gap.py
+
+Settings (env):
+  SIZES_USD      trade sizes in dollars              default 1000,10000,50000
+  LOOP_SECONDS   repeat every N seconds, 0 = once    default 0
+  EXCHANGES      which exchanges                     default binance,coinbase,kraken,okx,bybit,gemini
+  TAKER_FEES     your taker fee %, e.g. binance=0.075,okx=0.08   (defaults below = base tier, check yours)
+  MIN_NET_PCT    rows at/above this are marked GO   default 0.3
+  SHOW           rows printed per pair and size      default 5
+  POOLS_FILE     reuse a pools_found.json written by all_dex_watcher.py instead of discovering again
+Each run also appends every row to cex_dex_gaps.csv.
+"""
+import csv, json, os, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import morpho_watcher as mw  # noqa: E402  (RPC_URL, batch, revert_data, log)
+import alldex as ad  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FAKE = "0x00000000000000000000000000000000c0ffee01"  # MultiTokenArb code is placed here for the eth_call only
+FROM = "0x000000000000000000000000000000000000dEaD"
+with open(os.path.join(HERE, "MultiTokenArb.runtime.hex")) as f:
+    RUNTIME = "0x" + f.read().strip()
+OVERRIDE = {FAKE: {"code": RUNTIME}}
+
+SIZES_USD = [float(x) for x in (os.environ.get("SIZES_USD") or "1000,10000,50000").split(",") if x.strip()]
+LOOP = float(os.environ.get("LOOP_SECONDS") or 0)
+MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0.3)
+SHOW = int(os.environ.get("SHOW") or 5)
+EXCHANGES = [x.strip() for x in (os.environ.get("EXCHANGES") or "binance,coinbase,kraken,okx,bybit,gemini").split(",") if x.strip()]
+# Base-tier spot taker fees in %, from each exchange's public fee page. Set yours with TAKER_FEES.
+FEES = {"binance": 0.10, "coinbase": 0.60, "kraken": 0.40, "okx": 0.10, "bybit": 0.10, "gemini": 0.40}
+for item in (os.environ.get("TAKER_FEES") or "").split(","):
+    if "=" in item:
+        k, v = item.split("=")
+        FEES[k.strip().lower()] = float(v)
+STALE_SECONDS = 5.0
+# Typical gas units of one swap on each pool type (plus 21k for the tx). Gas price is read live.
+GAS_UNITS = {ad.DEX_UNI_V2: 110_000, ad.DEX_UNI_V3: 140_000, ad.DEX_UNI_V4: 150_000, ad.DEX_EKUBO: 120_000,
+             ad.DEX_FLUID: 170_000, ad.DEX_CURVE: 190_000, ad.DEX_BAL: 160_000}
+
+# Pairs from PR 9 that have an exchange order book. (base token, quote token, label, {exchange: (symbol, inverted)})
+# inverted = the exchange lists it the other way round (e.g. Coinbase USDT-USDC); the book is flipped.
+# WBTC and cbBTC are priced off the exchanges' BTC books (no exchange lists WBTC/cbBTC spot books);
+# Coinbase and Gemini books are in USD, used for the USDC side.
+# Not scanned (no order book on these exchanges): USDC/USDG, ETH/wstETH, ETH/weETH, WBTC/cbBTC (both BTC).
+PAIRS = [
+    (ad.WETH, ad.USDC, "ETH/USDC", {"binance": ("ETHUSDC", 0), "coinbase": ("ETH-USD", 0), "kraken": ("ETHUSDC", 0),
+                                    "okx": ("ETH-USDC", 0), "bybit": ("ETHUSDC", 0), "gemini": ("ethusd", 0)}),
+    (ad.WETH, ad.USDT, "ETH/USDT", {"binance": ("ETHUSDT", 0), "coinbase": ("ETH-USDT", 0), "kraken": ("ETHUSDT", 0),
+                                    "okx": ("ETH-USDT", 0), "bybit": ("ETHUSDT", 0)}),
+    (ad.WETH, ad.WBTC, "ETH/WBTC", {"binance": ("ETHBTC", 0), "coinbase": ("ETH-BTC", 0), "kraken": ("XETHXXBT", 0),
+                                    "okx": ("ETH-BTC", 0), "bybit": ("ETHBTC", 0), "gemini": ("ethbtc", 0)}),
+    (ad.WBTC, ad.USDT, "WBTC/USDT", {"binance": ("BTCUSDT", 0), "coinbase": ("BTC-USDT", 0), "kraken": ("XBTUSDT", 0),
+                                     "okx": ("BTC-USDT", 0), "bybit": ("BTCUSDT", 0)}),
+    (ad.USDC, ad.USDT, "USDC/USDT", {"binance": ("USDCUSDT", 0), "coinbase": ("USDT-USDC", 1), "kraken": ("USDCUSDT", 0),
+                                     "okx": ("USDC-USDT", 0), "bybit": ("USDCUSDT", 0)}),
+    (ad.CBBTC, ad.USDC, "cbBTC/USDC", {"binance": ("BTCUSDC", 0), "coinbase": ("BTC-USD", 0), "kraken": ("XBTUSDC", 0),
+                                       "okx": ("BTC-USDC", 0), "bybit": ("BTCUSDC", 0), "gemini": ("btcusd", 0)}),
+]
+STABLE_QUOTES = {ad.USDC, ad.USDT}
+log = mw.log
+
+
+# ------------------------------------------------------------------ exchange order books
+def _get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "cex-dex-gap", "Accept": "application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=8))
+
+
+def _f(rows):
+    return [(float(r[0]), float(r[1])) for r in rows]
+
+
+def book(ex, sym):
+    """(bids high->low, asks low->high) as [(price, base_size)], straight from the exchange."""
+    if ex == "binance":
+        d = _get(f"https://api.binance.com/api/v3/depth?symbol={sym}&limit=1000")
+        return _f(d["bids"]), _f(d["asks"])
+    if ex == "coinbase":
+        d = _get(f"https://api.exchange.coinbase.com/products/{sym}/book?level=2")
+        return _f(d["bids"]), _f(d["asks"])
+    if ex == "kraken":
+        d = _get(f"https://api.kraken.com/0/public/Depth?pair={sym}&count=500")
+        if d.get("error"):
+            raise RuntimeError(d["error"])
+        v = next(iter(d["result"].values()))
+        return _f(v["bids"]), _f(v["asks"])
+    if ex == "okx":
+        d = _get(f"https://www.okx.com/api/v5/market/books?instId={sym}&sz=400")
+        if d.get("code") not in ("0", 0):
+            raise RuntimeError(d.get("msg"))
+        return _f(d["data"][0]["bids"]), _f(d["data"][0]["asks"])
+    if ex == "bybit":
+        d = _get(f"https://api.bybit.com/v5/market/orderbook?category=spot&symbol={sym}&limit=200")
+        if d.get("retCode") != 0:
+            raise RuntimeError(d.get("retMsg"))
+        return _f(d["result"]["b"]), _f(d["result"]["a"])
+    if ex == "gemini":
+        d = _get(f"https://api.gemini.com/v1/book/{sym}?limit_bids=500&limit_asks=500")
+        return ([(float(r["price"]), float(r["amount"])) for r in d["bids"]],
+                [(float(r["price"]), float(r["amount"])) for r in d["asks"]])
+    raise ValueError(ex)
+
+
+def flip(bids, asks):
+    """Book of Q/B -> book of B/Q. A bid for Q at p (in B) is an ask for B at 1/p, size p*q."""
+    return ([(1 / p, p * q) for p, q in asks], [(1 / p, p * q) for p, q in bids])
+
+
+def sell_base(bids, base):
+    """Sell `base` into the bids. Returns quote received (before fee) or None if the book is too thin."""
+    got, left = 0.0, base
+    for p, q in bids:
+        take = min(q, left)
+        got += take * p
+        left -= take
+        if left <= 1e-12:
+            return got
+    return None
+
+
+def buy_with_quote(asks, quote):
+    """Spend `quote` on the asks. Returns base received (before fee) or None if the book is too thin."""
+    got, left = 0.0, quote
+    for p, q in asks:
+        cost = p * q
+        if cost >= left:
+            return got + left / p
+        got += q
+        left -= cost
+    return None
+
+
+def fetch_books():
+    jobs = [(i, ex, sym, inv) for i, (_, _, _, m) in enumerate(PAIRS) for ex, (sym, inv) in m.items() if ex in EXCHANGES]
+
+    def one(j):
+        i, ex, sym, inv = j
+        try:
+            b, a = book(ex, sym)
+            if inv:
+                b, a = flip(b, a)
+            if not b or not a:
+                raise RuntimeError("empty book")
+            return i, ex, sym, (b, a, time.time()), None
+        except Exception as e:  # noqa: BLE001
+            return i, ex, sym, None, str(e)[:80]
+
+    out = {}
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for i, ex, sym, bk, err in pool.map(one, jobs):
+            if bk:
+                out[(i, ex)] = (sym,) + bk
+            else:
+                log(f"  {ex} {sym}: no book ({err})")
+    return out
+
+
+# ------------------------------------------------------------------ DEX quotes (eth_call + state override)
+def dex_out(venue_amounts, tag):
+    """venue_amounts = [(venue, token_in, token_out, amount_in)] -> list of amount_out (None if pool failed)."""
+    calls = [("eth_call", [{"from": FROM, "to": FAKE, "data": ad.quote_data(t_in, amt, [v.step(t_in, t_out)])}, tag, OVERRIDE])
+             for v, t_in, t_out, amt in venue_amounts]
+    outs = []
+    for (v, t_in, t_out, amt), r in zip(venue_amounts, mw.batch(calls) if calls else []):
+        q = ad.decode_quote(mw.revert_data(r))
+        outs.append(q[t_out] if q and q.get(t_out, 0) > 0 else None)
+    return outs
+
+
+def load_venues():
+    pf = os.environ.get("POOLS_FILE")
+    venues = {}
+    if pf and os.path.exists(pf):
+        for p in json.load(open(pf)):
+            key = tuple(ad.lo(x) for x in p["pair"])
+            venues.setdefault(frozenset(key), []).append(
+                ad.Venue(p["exchange"], p["dex"], p["pool"], key[0], key[1], bytes.fromhex(p["config"][2:]), p["native"]))
+    out = {}
+    for i, (b, q, label, _) in enumerate(PAIRS):
+        vs = venues.get(frozenset((b, q)))
+        if vs is None:
+            vs = ad.discover(mw.batch, b, q, log=lambda *_: None)
+        out[i] = vs
+        log(f"{label}: {len(vs)} DEX pools")
+    return out
+
+
+def decimals(tokens):
+    res = mw.batch([("eth_call", [{"to": t, "data": "0x" + ad.SEL["decimals()"]}, "latest"]) for t in tokens])
+    return {t: int(r["result"], 16) for t, r in zip(tokens, res)}
+
+
+# ------------------------------------------------------------------ one scan
+def mid(bk):
+    return (bk[1][0][0] + bk[2][0][0]) / 2
+
+
+def usd_prices(books):
+    """USD value of each token, from the exchanges' own books (median mid across exchanges). USDC/USDT = $1."""
+    def med(i):
+        xs = sorted(mid(v) for (k, _), v in books.items() if k == i)
+        return xs[len(xs) // 2] if xs else None
+    eth = med(1) or med(0)
+    btc = med(3) or med(5)
+    return {ad.USDC: 1.0, ad.USDT: 1.0, ad.WETH: eth, ad.WBTC: btc, ad.CBBTC: btc}
+
+
+def scan(venues, dec, writer):
+    bn = int(mw.rpc("eth_blockNumber", []), 16)
+    tag = hex(bn)
+    gas_price = int(mw.rpc("eth_gasPrice", []), 16)
+    t0 = time.time()
+    books = fetch_books()
+    usd = usd_prices(books)
+    if not usd[ad.WETH]:
+        log("no ETH price from any exchange; skipping this round")
+        return
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    log(f"block {bn:,}  gas {gas_price / 1e9:.3f} gwei  ETH ${usd[ad.WETH]:,.2f}  BTC ${usd[ad.WBTC] or 0:,.2f} (exchange mids)")
+
+    for i, (base, quote, label, _) in enumerate(PAIRS):
+        vs = venues[i]
+        exs = [(ex, books[(i, ex)]) for ex in EXCHANGES if (i, ex) in books]
+        if not vs or not exs or not usd.get(quote) or not usd.get(base):
+            continue
+        db, dq = dec[base], dec[quote]
+        # Direction A: buy base on every DEX pool with S of quote.  Direction B: base bought on each exchange -> sell on every pool.
+        reqs, meta = [], []
+        for s in SIZES_USD:
+            q_amt = s / usd[quote]
+            for v in vs:
+                reqs.append((v, quote, base, int(q_amt * 10 ** dq)))
+                meta.append(("A", s, None, v, q_amt, None))
+            for ex, (sym, bids, asks, ts) in exs:
+                got = buy_with_quote(asks, q_amt)
+                if got is None:
+                    continue
+                base_amt = got * (1 - FEES.get(ex, 0) / 100)
+                for v in vs:
+                    reqs.append((v, base, quote, int(base_amt * 10 ** db)))
+                    meta.append(("B", s, ex, v, q_amt, base_amt))
+        outs = dex_out([(v, a, b, amt) for v, a, b, amt in reqs], tag)
+
+        rows = []
+        for (d, s, ex_b, v, q_amt, base_amt), out in zip(meta, outs):
+            if out is None:
+                continue
+            gas_usd = (21_000 + GAS_UNITS.get(v.dex, 150_000)) * gas_price / 1e18 * usd[ad.WETH]
+            if d == "A":
+                base_got = out / 10 ** db
+                for ex, (sym, bids, asks, ts) in exs:
+                    fee = FEES.get(ex, 0) / 100
+                    proceeds = sell_base(bids, base_got)
+                    if proceeds is None:
+                        continue
+                    end_q = proceeds * (1 - fee)
+                    rows.append(dict(dir="A", size=s, ex=ex, sym=sym, ts=ts, v=v, start_q=q_amt, end_q=end_q,
+                                     dex_px=q_amt / base_got, cex_px=proceeds / base_got,
+                                     cex_fee=proceeds * fee * usd[quote], gas=gas_usd))
+            else:
+                sym, bids, asks, ts = dict(exs)[ex_b]
+                end_q = out / 10 ** dq
+                fee = FEES.get(ex_b, 0) / 100
+                rows.append(dict(dir="B", size=s, ex=ex_b, sym=sym, ts=ts, v=v, start_q=q_amt, end_q=end_q,
+                                 dex_px=end_q / base_amt, cex_px=q_amt / (base_amt / (1 - fee)),
+                                 cex_fee=q_amt * fee * usd[quote], gas=gas_usd))
+        for r in rows:
+            r["net"] = (r["end_q"] - r["start_q"]) * usd[quote] - r["gas"]
+            r["pct"] = 100 * r["net"] / r["size"]
+            r["age"] = time.time() - r["ts"]
+
+        ccy = "$" if quote in STABLE_QUOTES else ""
+        unit = "" if quote in STABLE_QUOTES else (" BTC" if quote in (ad.WBTC, ad.CBBTC) else "")
+        for s in SIZES_USD:
+            rs = sorted((r for r in rows if r["size"] == s), key=lambda r: -r["net"])
+            if not rs:
+                continue
+            log(f"--- {label}  ${s:,.0f}  ({len(rs)} exchange x pool x direction checked)")
+            for r in rs[:SHOW]:
+                go = "GO " if r["pct"] >= MIN_NET_PCT else "   "
+                stale = "  STALE BOOK" if r["age"] > STALE_SECONDS else ""
+                dex_txt = f"{r['v'].where()} {ccy}{r['dex_px']:,.6g}{unit}"
+                cex_txt = f"{r['ex'].capitalize()} {r['sym']} {ccy}{r['cex_px']:,.6g}{unit}"
+                if r["dir"] == "A":
+                    route = f"BUY on {dex_txt}  ->  SELL on {cex_txt}"
+                else:
+                    route = f"BUY on {cex_txt}  ->  SELL on {dex_txt}"
+                log(f"{go}net ${r['net']:+,.2f} ({r['pct']:+.3f}%)  {route}  "
+                    f"[{r['ex']} fee ${r['cex_fee']:.2f}, gas ${r['gas']:.2f}, DEX fee+slippage inside quote]{stale}")
+            for r in rs:
+                writer.writerow([stamp, bn, label, s, r["dir"], r["ex"], r["sym"], r["v"].name, r["v"].pool,
+                                 "0x" + r["v"].config.hex(), f"{r['dex_px']:.10g}", f"{r['cex_px']:.10g}",
+                                 f"{r['cex_fee']:.4f}", f"{r['gas']:.4f}", f"{r['net']:.4f}", f"{r['pct']:.5f}",
+                                 f"{r['age']:.2f}"])
+    log(f"round took {time.time() - t0:.1f}s")
+
+
+def main():
+    tokens = sorted({t for b, q, *_ in PAIRS for t in (b, q)})
+    dec = decimals(tokens)
+    venues = load_venues()
+    new = not os.path.exists("cex_dex_gaps.csv")
+    with open("cex_dex_gaps.csv", "a", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["time", "block", "pair", "size_usd", "direction(A=buy DEX sell CEX, B=buy CEX sell DEX)",
+                        "exchange", "symbol", "dex", "pool", "pool_config_or_id", "dex_price", "cex_price",
+                        "cex_fee_usd", "gas_usd", "net_usd", "net_pct", "book_age_s"])
+        while True:
+            try:
+                scan(venues, dec, w)
+                f.flush()
+            except Exception as e:  # noqa: BLE001
+                log(f"round failed: {e}")
+            if LOOP <= 0:
+                break
+            time.sleep(LOOP)
+
+
+if __name__ == "__main__":
+    main()
