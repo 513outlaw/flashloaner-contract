@@ -1761,6 +1761,9 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
             let near = closest.map_or("no quotes answered".to_string(), |(i, pct, net)| {
                 format!("closest: {} {} net {net:+.6} ETH (${:+.2}, {pct:+.3}%)", jobs[i].pair, jobs[i].label, net * h.usd)
             });
+            if let Some((i, _, _)) = closest {
+                xcheck(sh, &jobs[i], &tag, bn);
+            }
             log(&format!(
                 "#{bn} no trade >= {}% (ETH ${:.0}, WBTC {:.4} ETH, base fee {:.3} gwei, {} quotes); {near}",
                 t.min_pct,
@@ -1774,7 +1777,10 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
     };
     let j = &jobs[bi];
     log(&format!("#{bn} OPPORTUNITY {} {}: net {net:+.6} ETH (${:+.2})", j.pair, j.label, net * h.usd));
-    let Some(key) = &sh.key else { return Ok(()) }; // dry run
+    let Some(key) = &sh.key else {
+        xcheck(sh, j, &tag, bn);
+        return Ok(()); // dry run
+    };
     let mut st = sh.send.lock().unwrap();
     if st.2.is_some() {
         log("previous tx still pending, not sending another");
@@ -1824,6 +1830,7 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
         log(&format!("protect: {}", r.as_str().unwrap_or("")));
     }
     log(&format!("SENT {hash} go() on {} minProfit {minp} via {how}", j.contract));
+    xcheck(sh, j, &tag, bn); // after the send, so it never slows it down
     // a bundle that misses its 2 blocks is gone: stop waiting for it after 3 blocks
     // (the receipt check drops a tx once bn - at > PENDING_BLOCKS)
     let at = if how == "bundle" { bn.saturating_sub(cfg.pending_blocks.saturating_sub(3)) } else { bn };
@@ -1870,6 +1877,70 @@ fn sweep(sh: &Shared, h: &Head, t: &Trig, bn: u64, tag: &str) -> Result<(), Stri
     Ok(())
 }
 
+
+// ---------------------------------------------------------------- price cross-check (xcheck.py)
+/// Jason's sources side by side for one candidate, every leg: the pool's own on-chain quote (this block,
+/// one-leg quote() through our contract, each leg fed the previous leg's output), DexPaprika's price for
+/// that pool (with its age) and the Uniswap Trading API's best route for the same amount. The on-chain
+/// part runs here; DexPaprika + Uniswap run in xcheck.py on a background thread, so it never delays a send.
+/// XCHECK=0 turns it off. XCHECK_PY = path of xcheck.py (default ./xcheck.py).
+fn xcheck(sh: &Shared, j: &Job, tag: &str, bn: u64) {
+    if env::var("XCHECK").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let (Some(m), Some(owner)) = (&sh.multi, sh.owners.get("Multi")) else { return };
+    let (loan, amt, legs): (String, u128, Vec<(Venue, String, String)>) = match &j.go {
+        Go::Multi { loan, other, amt, x, y } => (loan.clone(), *amt, vec![(x.clone(), loan.clone(), other.clone()), (y.clone(), other.clone(), loan.clone())]),
+        Go::Route { loan, amt, legs } => (loan.clone(), *amt, legs.clone()),
+        _ => return,
+    };
+    let _ = loan;
+    let mut amount_in = amt;
+    let mut out = Vec::new();
+    for (v, tin, tout) in &legs {
+        let data = format!("0x{}{}", sh.s.m_quote, multi_args(tin, amount_in, &[Leg { v, tin, tout, amount_in }], None));
+        let d = sh.rpc.batch(vec![("eth_call", json!([{"from": owner, "to": j.contract, "data": data}, tag]))]).ok().and_then(|r| r.first().and_then(revert_data)).unwrap_or_default();
+        let got = d
+            .strip_prefix("0x")
+            .and_then(|b| b.strip_prefix(sh.s.e_mquote.as_str()))
+            .and_then(decode_mquote)
+            .and_then(|q| q.into_iter().find(|(t, _)| t == tout).map(|x| x.1))
+            .unwrap_or(0)
+            .max(0) as u128;
+        let (si, di) = m.tokens.get(tin).cloned().unwrap_or((sym(tin), 18));
+        let (so, d_o) = m.tokens.get(tout).cloned().unwrap_or((sym(tout), 18));
+        out.push(json!({"name": v.name, "pool": v.pool, "tin": tin, "tout": tout, "sym_in": si, "sym_out": so, "dec_in": di, "dec_out": d_o, "amount_in": amount_in.to_string(), "onchain_out": got.to_string()}));
+        if got == 0 {
+            break;
+        }
+        amount_in = got;
+    }
+    let job = json!({"block": bn, "label": j.label, "legs": out}).to_string();
+    let py = env::var("XCHECK_PY").unwrap_or_else(|_| "xcheck.py".into());
+    thread::spawn(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let child = Command::new("python3").arg(&py).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        let Ok(mut child) = child else {
+            log(&format!("xcheck: could not start python3 {py}"));
+            return;
+        };
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(job.as_bytes());
+        }
+        match child.wait_with_output() {
+            Ok(o) => {
+                for l in String::from_utf8_lossy(&o.stdout).lines() {
+                    log(l);
+                }
+                if !o.status.success() {
+                    log(&format!("xcheck: {py} failed: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")));
+                }
+            }
+            Err(e) => log(&format!("xcheck: {e}")),
+        }
+    });
+}
 // ---------------------------------------------------------------- back-run loop (backrun_bot.py)
 /// Pairs (and V3 pair indexes) named by this pending tx's calldata or destination
 fn touched(sh: &Shared, input: &str, to: &str) -> (HashSet<&'static str>, HashSet<usize>, HashSet<usize>) {
