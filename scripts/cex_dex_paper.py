@@ -9,33 +9,42 @@ How the rival makes money (decoded Dec 20 2026, blocks 26,673,350-26,673,387):
   and hedges on the exchange. Edge per trade is a few hundredths of a percent, so it only pays at near-zero
   exchange fees.
 
-What this bot does each round, for every market below and both directions:
+Each round, for every exchange (all 25 from scripts/cex_dex_gap.py), every market below, every size, both ways:
   A. SELL the coin in the pool (exact pool quote) + BUY it back on the exchange (walk its asks, pay taker fee)
   B. BUY the coin in the pool + SELL it on the exchange (walk its bids, pay taker fee)
   net $ = what you end with - what you started with - gas - builder tip
-  Pool numbers come from the pool itself: a tiny probe contract is placed at a fake address with eth_call
-  state override, runs the real swap and reverts with the pool's own amounts. Nothing is deployed.
+  Pool numbers come from the pool itself: a tiny probe contract (test/sim/QuoteProbe.sol) is placed at a fake
+  address with eth_call state override, runs the real swap and reverts with the pool's own amounts.
+  Exchange books, symbols and base-tier taker fees come from scripts/cex_dex_gap.py (book(), FEES, FEE_SYM).
 
+Each exchange gets its own paper account (PAPER_USD split evenly over USD, ETH and BTC, half in the contract and
+half on that exchange). A paper trade counts only if it clears MIN_NET_PCT and both sides hold enough coins.
 Limits (project rules, change with env): MIN_NET_PCT 0.3, MAX_POS_PCT 5 (of paper capital per trade),
-DAILY_LOSS_USD 500 (paper stops for the day when hit).
+DAILY_LOSS_USD 500 per exchange account (that account stops for the day when hit).
+
+Some exchanges don't serve US residents (Binance.com, OKX, Bybit, Gate global, MEXC, Bitget, KuCoin, HTX and
+others). The bot only reads their public prices; trading there from the US would break their terms.
 
 Run on a free node (never the paid live node):
   RPC_URL=https://ethereum-rpc.publicnode.com python3 scripts/cex_dex_paper.py
 Env:
-  EXCHANGE        gemini | coinbase | kraken                default gemini
-  TAKER_FEE_PCT   your real taker fee on that exchange      default 0.60 (Coinbase/Gemini starter tier)
-  PAPER_USD       paper capital, split half on-chain / half on the exchange   default 10000
+  EXCHANGES       comma list                                default: all of cex_dex_gap.ALL_EXCHANGES
+  TAKER_FEES      your real fees, e.g. gate=0.09,coinbase=0.40   (default: base tier in cex_dex_gap.FEES)
+  PAPER_USD       paper capital per exchange account        default 10000
   SIZES_USD       trade sizes to try                        default 100,250,500
   GAS_UNITS       gas per swap tx                           default 150000 (rival: 134k-338k)
   TIP_USD         builder tip per trade                     default 0.25 (rival paid ~$0.23)
   LOOP_SECONDS    seconds between rounds, 0 = one round     default 12
 """
 import csv, json, os, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 RPC = os.environ.get("RPC_URL", "https://ethereum-rpc.publicnode.com")
-EXCHANGE = os.environ.get("EXCHANGE", "gemini").lower()
-TAKER = float(os.environ.get("TAKER_FEE_PCT", "0.60")) / 100
+import cex_dex_gap as gap  # noqa: E402  (exchange books, symbols, fees for 25 exchanges)
+
 PAPER_USD = float(os.environ.get("PAPER_USD", "10000"))
 SIZES = [float(x) for x in os.environ.get("SIZES_USD", "100,250,500").split(",")]
 GAS_UNITS = int(os.environ.get("GAS_UNITS", "150000"))
@@ -45,24 +54,20 @@ MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT", "0.3"))
 MAX_POS_PCT = float(os.environ.get("MAX_POS_PCT", "5"))
 DAILY_LOSS = float(os.environ.get("DAILY_LOSS_USD", "500"))
 CSV = os.environ.get("PAPER_CSV", "cex_dex_paper.csv")
+EXCHANGES = gap.EXCHANGES
 
-# QuoteProbe runtime (source: test/sim/QuoteProbe.sol): quote(pool,zeroForOne,amountIn) reverts D(a0,a1)
 PROBE = "0x00000000000000000000000000000000000c0de2"
-PROBE_CODE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "QuoteProbe.runtime.hex")).read().strip()
+PROBE_CODE = open(os.path.join(HERE, "QuoteProbe.runtime.hex")).read().strip()
 
-WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
 # The rival's own pools (seen in its txs Dec 20). base = the coin, quote = what it is priced in.
-# exch: symbol per exchange and whether its price must be inverted (exchange quotes base per quote).
+# gap_pair = index into cex_dex_gap.PAIRS for the exchange symbol; flip = that pair is listed the other way round.
 MARKETS = [
     {"name": "ETH/USDC Uni V3 0.01%", "pool": "0xe0554a476a092703abdb3ef35c80e0d76d32939f",
-     "base_is_t0": False, "bdec": 18, "qdec": 6, "usd_per_quote": "1", "b": "ETH", "q": "USD",
-     "exch": {"gemini": ("ethusd", False), "coinbase": ("ETH-USD", False), "kraken": ("XETHZUSD", False)}},
+     "base_is_t0": False, "bdec": 18, "qdec": 6, "b": "ETH", "q": "USD", "gap_pair": 0, "flip": False},
     {"name": "ETH/USDT Slipstream 0.0143%", "pool": "0xba9abfdfb7c28e232d853d85c619e4248971aa31",
-     "base_is_t0": True, "bdec": 18, "qdec": 6, "usd_per_quote": "1", "b": "ETH", "q": "USD",
-     "exch": {"gemini": ("ethusd", False), "coinbase": ("ETH-USD", False), "kraken": ("XETHZUSD", False)}},
+     "base_is_t0": True, "bdec": 18, "qdec": 6, "b": "ETH", "q": "USD", "gap_pair": 1, "flip": False},
     {"name": "WBTC/WETH Slipstream 0.0121%", "pool": "0x4650ff4fe74407859219c8eb9ce5cffc91c7988d",
-     "base_is_t0": True, "bdec": 8, "qdec": 18, "usd_per_quote": "eth", "b": "BTC", "q": "ETH",
-     "exch": {"gemini": ("ethbtc", True), "coinbase": ("ETH-BTC", True), "kraken": ("XETHXXBT", True)}},
+     "base_is_t0": True, "bdec": 8, "qdec": 18, "b": "BTC", "q": "ETH", "gap_pair": 2, "flip": True},
 ]
 
 
@@ -74,8 +79,7 @@ def http_json(url, body=None):
 
 
 def rpc(method, params):
-    r = http_json(RPC, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-    return r
+    return http_json(RPC, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 
 
 def pool_quote(pool, zero_for_one, amount_in):
@@ -93,45 +97,35 @@ def pool_quote(pool, zero_for_one, amount_in):
     return out if out > 0 else None
 
 
-def book(symbol, invert):
-    """(bids, asks) as [(price, size)] with price = quote per base, size in base."""
-    if EXCHANGE == "gemini":
-        d = http_json(f"https://api.gemini.com/v1/book/{symbol}?limit_bids=200&limit_asks=200")
-        bids = [(float(x["price"]), float(x["amount"])) for x in d["bids"]]
-        asks = [(float(x["price"]), float(x["amount"])) for x in d["asks"]]
-    elif EXCHANGE == "coinbase":
-        d = http_json(f"https://api.exchange.coinbase.com/products/{symbol}/book?level=2")
-        bids = [(float(p), float(s)) for p, s, _ in d["bids"][:200]]
-        asks = [(float(p), float(s)) for p, s, _ in d["asks"][:200]]
-    elif EXCHANGE == "kraken":
-        d = http_json(f"https://api.kraken.com/0/public/Depth?pair={symbol}&count=200")["result"]
-        v = next(iter(d.values()))
-        bids = [(float(p), float(s)) for p, s, _ in v["bids"]]
-        asks = [(float(p), float(s)) for p, s, _ in v["asks"]]
-    else:
-        raise SystemExit(f"unknown EXCHANGE {EXCHANGE}")
-    if invert:  # exchange quotes X per base the other way round (e.g. ETH-BTC for a BTC/ETH pool)
-        bids, asks = ([(1 / p, s * p) for p, s in asks], [(1 / p, s * p) for p, s in bids])
-    return bids, asks
+def safe_quote(pool, zero_for_one, amount_in):
+    try:
+        return pool_quote(pool, zero_for_one, amount_in)
+    except Exception as e:  # node timeout / 429: skip this quote, try again next round
+        print(f"  pool quote failed for {pool}: {e}", flush=True)
+        return None
 
 
-def sell_base(bids, base):
-    """Quote received for selling `base` into bids, after taker fee. None if the book is too thin."""
-    got, left = 0.0, base
-    for p, s in bids:
-        t = min(left, s); got += t * p; left -= t
+def ex_book(ex, m):
+    """(bids, asks, fee) priced in quote per base for market m on exchange ex, or None if not listed / failed."""
+    sym_entry = gap.PAIRS[m["gap_pair"]][3].get(ex)
+    if not sym_entry or ex in gap.BLOCKED:
+        return None
+    sym, inv = sym_entry
+    bids, asks = gap.book(ex, sym)
+    if bool(inv) != m["flip"]:
+        bids, asks = gap.flip(bids, asks)
+    if not bids or not asks:
+        return None
+    return bids, asks, gap.fee_of(ex, sym)
+
+
+def walk(levels, base):
+    """Quote value of `base` walked through levels (before fee), or None if the book is too thin."""
+    tot, left = 0.0, base
+    for p, s in levels:
+        t = min(left, s); tot += t * p; left -= t
         if left <= 1e-12:
-            return got * (1 - TAKER)
-    return None
-
-
-def buy_base(asks, base):
-    """Quote paid to buy `base` from asks, after taker fee."""
-    paid, left = 0.0, base
-    for p, s in asks:
-        t = min(left, s); paid += t * p; left -= t
-        if left <= 1e-12:
-            return paid * (1 + TAKER)
+            return tot
     return None
 
 
@@ -144,116 +138,123 @@ def log_row(row):
         w.writerow(row)
 
 
-def safe_quote(pool, zero_for_one, amount_in):
-    try:
-        return pool_quote(pool, zero_for_one, amount_in)
-    except Exception as e:  # node timeout / 429: skip this quote, try again next round
-        print(f"  pool quote failed for {pool}: {e}", flush=True)
-        return None
-
-
 def main():
-    day_pnl, day = 0.0, datetime.now(timezone.utc).date()
-    paper_pnl = 0.0
+    gap.resolve_markets()
     max_trade = PAPER_USD * MAX_POS_PCT / 100
-    # Paper inventory per venue, in coins. Start: capital split evenly over ETH, USD, BTC on chain and on the
-    # exchange (priced at the first round). A paper trade only counts if both venues hold enough to fund it.
-    inv = None
-    print(f"PAPER ONLY. exchange={EXCHANGE} taker={TAKER*100:.3f}% capital=${PAPER_USD:,.0f} "
-          f"max per trade=${max_trade:,.0f} min net={MIN_NET_PCT}% node={RPC.split('/')[2]}", flush=True)
+    sizes = [s for s in SIZES if s <= max_trade]
+    if not sizes:
+        raise SystemExit(f"every size in SIZES_USD is over the max trade ${max_trade:,.0f}")
+    big = max(sizes)
+    print(f"PAPER ONLY. {len(EXCHANGES)} exchanges, capital ${PAPER_USD:,.0f} per exchange account, "
+          f"max per trade ${max_trade:,.0f}, min net {MIN_NET_PCT}%, node {RPC.split('/')[2]}", flush=True)
+    acct = {}  # exchange -> {"inv": {...}, "pnl": $, "day": $, "date": d, "trades": n}
     while True:
         now = datetime.now(timezone.utc)
-        if now.date() != day:
-            day_pnl, day = 0.0, now.date()
-        if day_pnl <= -DAILY_LOSS:
-            print(f"{now:%H:%M:%S} daily paper loss cap ${DAILY_LOSS:.0f} hit; waiting for tomorrow", flush=True)
-            time.sleep(60); continue
         try:
             blk = int(rpc("eth_blockNumber", [])["result"], 16)
             gas_price = int(rpc("eth_gasPrice", [])["result"], 16)
-            ethusd_b, ethusd_a = book(*MARKETS[0]["exch"][EXCHANGE])
-            eth_usd = (ethusd_b[0][0] + ethusd_a[0][0]) / 2
-        except Exception as e:  # node or exchange hiccup: try again next round
-            print(f"{now:%H:%M:%S} skipped round: {e}", flush=True); time.sleep(max(LOOP, 5)); continue
-        if inv is None:
+        except Exception as e:
+            print(f"{now:%H:%M:%S} skipped round (node): {e}", flush=True); time.sleep(max(LOOP, 5)); continue
+
+        # all exchange books in parallel
+        def get(job):
+            ex, i = job
             try:
-                bb, ba = book(*MARKETS[2]["exch"][EXCHANGE])
-                btc_eth = (bb[0][0] + ba[0][0]) / 2
-            except Exception as e:
-                print(f"{now:%H:%M:%S} skipped round: {e}", flush=True); time.sleep(max(LOOP, 5)); continue
-            each = PAPER_USD / 6
-            inv = {v: {"USD": each, "ETH": each / eth_usd, "BTC": each / eth_usd / btc_eth} for v in ("chain", "exch")}
-            print(f"paper inventory per venue: ${each:,.0f} each of USD, ETH, BTC", flush=True)
+                return job, ex_book(ex, MARKETS[i])
+            except Exception:  # noqa: BLE001  (not listed, geo-blocked, timeout)
+                return job, None
+        with ThreadPoolExecutor(16) as tp:
+            books = dict(tp.map(get, [(ex, i) for ex in EXCHANGES for i in range(len(MARKETS))]))
+
+        # reference price per market = median top-of-book mid across exchanges (sets the coin amount per size)
+        def ref_mid(i):
+            ms = sorted((b[0][0][0] + b[1][0][0]) / 2 for (ex, j), b in books.items() if j == i and b)
+            return ms[len(ms) // 2] if ms else None
+        mids = [ref_mid(i) for i in range(len(MARKETS))]
+        if not mids[0]:
+            print(f"{now:%H:%M:%S} no ETH/USD book from any exchange; retrying", flush=True)
+            time.sleep(max(LOOP, 5)); continue
+        eth_usd = mids[0]
         cost_usd = gas_price * GAS_UNITS / 1e18 * eth_usd + TIP_USD
-        best = None
-        for m in MARKETS:
-            try:
-                bids, asks = book(*m["exch"][EXCHANGE])
-            except Exception as e:
-                print(f"  {m['name']}: exchange book failed: {e}", flush=True); continue
-            usd_q = 1.0 if m["usd_per_quote"] == "1" else eth_usd
-            mid_q = (bids[0][0] + asks[0][0]) / 2  # quote per base on the exchange
-            for size in SIZES:
-                if size > max_trade:
+
+        # pool quotes once per market/size/direction (same pool for every exchange)
+        q = {}
+        for i, m in enumerate(MARKETS):
+            if not mids[i]:
+                continue
+            usd_q = 1.0 if m["q"] == "USD" else eth_usd
+            for size in sizes:
+                base = size / usd_q / mids[i]
+                q_in = base * mids[i]
+                a = safe_quote(m["pool"], m["base_is_t0"], base * 10 ** m["bdec"])
+                b = safe_quote(m["pool"], not m["base_is_t0"], q_in * 10 ** m["qdec"])
+                q[(i, size)] = (base, q_in, usd_q, a and a / 10 ** m["qdec"], b and b / 10 ** m["bdec"])
+
+        board = []
+        for ex in EXCHANGES:
+            a_ = acct.get(ex)
+            if a_ is None:
+                if not mids[2]:
                     continue
-                base = size / usd_q / mid_q
-                # A: sell base in pool, buy it back on the exchange
-                out_q = safe_quote(m["pool"], m["base_is_t0"], base * 10 ** m["bdec"])
-                back = buy_base(asks, base)
-                if out_q and back:
-                    net = (out_q / 10 ** m["qdec"] - back) * usd_q - cost_usd
-                    if best is None or net > best[0]:
-                        best = (net, (m, size, "A sell pool, buy exch", net))
-                    pct = net / size * 100
-                    if abs(pct) > 20:  # a quote this far off means a bad read, not a trade
+                each = PAPER_USD / 6
+                a_ = acct[ex] = {"inv": {v: {"USD": each, "ETH": each / eth_usd, "BTC": each / eth_usd / mids[2]}
+                                         for v in ("chain", "exch")}, "pnl": 0.0, "day": 0.0,
+                                 "date": now.date(), "trades": 0}
+            if a_["date"] != now.date():
+                a_["day"], a_["date"] = 0.0, now.date()
+            inv = a_["inv"]
+            best = None
+            for i, m in enumerate(MARKETS):
+                bk = books.get((ex, i))
+                if not bk:
+                    continue
+                bids, asks, fee = bk
+                for size in sizes:
+                    if (i, size) not in q:
                         continue
-                    row = {"utc": now.isoformat(timespec="seconds"), "block": blk, "market": m["name"],
-                           "pool": m["pool"], "dir": "A sell in pool, buy on exchange", "size_usd": size,
-                           "net_usd": round(net, 4), "net_pct": round(pct, 4), "gas_tip_usd": round(cost_usd, 4),
-                           "exchange": EXCHANGE, "taker_pct": TAKER * 100, "paper_trade": pct >= MIN_NET_PCT}
-                    if row["paper_trade"]:
-                        oq = out_q / 10 ** m["qdec"]
-                        if inv["chain"][m["b"]] < base or inv["exch"][m["q"]] < back:
-                            row["paper_trade"] = "no inventory"
-                        else:
-                            inv["chain"][m["b"]] -= base; inv["chain"][m["q"]] += oq
-                            inv["exch"][m["q"]] -= back; inv["exch"][m["b"]] += base
-                    log_row(row)
-                    if row["paper_trade"] is True:
-                        paper_pnl += net; day_pnl += net
-                        print(f"{now:%H:%M:%S} PAPER TRADE {m['name']} A ${size:.0f}: net ${net:.2f}", flush=True)
-                # B: buy base in pool with quote, sell base on the exchange
-                q_in = base * mid_q
-                got_b = safe_quote(m["pool"], not m["base_is_t0"], q_in * 10 ** m["qdec"])
-                if got_b:
-                    sold = sell_base(bids, got_b / 10 ** m["bdec"])
-                    if sold:
-                        net = (sold - q_in) * usd_q - cost_usd
+                    base, q_in, usd_q, out_q, got_b = q[(i, size)]
+                    rows = []
+                    if out_q:  # A: sell base in pool, buy it back on the exchange
+                        back = walk(asks, base)
+                        if back:
+                            back *= 1 + fee
+                            rows.append(("A sell in pool, buy on exchange", (out_q - back) * usd_q - cost_usd,
+                                         (m["b"], base, m["q"], out_q), (m["q"], back, m["b"], base)))
+                    if got_b:  # B: buy base in pool, sell it on the exchange
+                        sold = walk(bids, got_b)
+                        if sold:
+                            sold *= 1 - fee
+                            rows.append(("B buy in pool, sell on exchange", (sold - q_in) * usd_q - cost_usd,
+                                         (m["q"], q_in, m["b"], got_b), (m["b"], got_b, m["q"], sold)))
+                    for d, net, (c_out, c_amt, c_in, c_got), (e_out, e_amt, e_in, e_got) in rows:
                         pct = net / size * 100
-                        if abs(pct) > 20:
+                        if abs(pct) > 20:  # a quote this far off means a bad read, not a trade
                             continue
-                        row = {"utc": now.isoformat(timespec="seconds"), "block": blk, "market": m["name"],
-                               "pool": m["pool"], "dir": "B buy in pool, sell on exchange", "size_usd": size,
-                               "net_usd": round(net, 4), "net_pct": round(pct, 4),
-                               "gas_tip_usd": round(cost_usd, 4), "exchange": EXCHANGE, "taker_pct": TAKER * 100,
-                               "paper_trade": pct >= MIN_NET_PCT}
-                        if row["paper_trade"]:
-                            gb = got_b / 10 ** m["bdec"]
-                            if inv["chain"][m["q"]] < q_in or inv["exch"][m["b"]] < gb:
-                                row["paper_trade"] = "no inventory"
-                            else:
-                                inv["chain"][m["q"]] -= q_in; inv["chain"][m["b"]] += gb
-                                inv["exch"][m["b"]] -= gb; inv["exch"][m["q"]] += sold
-                        log_row(row)
-                        if row["paper_trade"] is True:
-                            paper_pnl += net; day_pnl += net
-                            print(f"{now:%H:%M:%S} PAPER TRADE {m['name']} B ${size:.0f}: net ${net:.2f}", flush=True)
-                        if best is None or net > best[0]:
-                            best = (net, (m, size, "B buy pool, sell exch", net))
-        if best and best[1]:
-            m, size, d, net = best[1]
-            print(f"{now:%H:%M:%S} block {blk:,} best: {m['name']} {d} ${size:.0f} -> ${net:+.2f} "
-                  f"(gas+tip ${cost_usd:.2f}) | paper total ${paper_pnl:+.2f} today ${day_pnl:+.2f}", flush=True)
+                        status = pct >= MIN_NET_PCT
+                        if status and a_["day"] <= -DAILY_LOSS:
+                            status = "daily loss cap"
+                        elif status and (inv["chain"][c_out] < c_amt or inv["exch"][e_out] < e_amt):
+                            status = "no inventory"
+                        if status is True:
+                            inv["chain"][c_out] -= c_amt; inv["chain"][c_in] += c_got
+                            inv["exch"][e_out] -= e_amt; inv["exch"][e_in] += e_got
+                            a_["pnl"] += net; a_["day"] += net; a_["trades"] += 1
+                            print(f"{now:%H:%M:%S} PAPER TRADE {gap.ex_name(ex)} {m['name']} {d} ${size:.0f}: "
+                                  f"net ${net:.2f}", flush=True)
+                        log_row({"utc": now.isoformat(timespec="seconds"), "block": blk, "exchange": gap.ex_name(ex),
+                                 "taker_pct": round(fee * 100, 3), "market": m["name"], "pool": m["pool"], "dir": d,
+                                 "size_usd": size, "net_usd": round(net, 4), "net_pct": round(pct, 4),
+                                 "gas_tip_usd": round(cost_usd, 4), "paper_trade": status})
+                        if size == big and (best is None or net > best[0]):
+                            best = (net, m["name"], d, fee)
+            if best:
+                board.append((best[0], gap.ex_name(ex), best[3] * 100, best[1], best[2], a_))
+        board.sort(key=lambda x: -x[0])
+        print(f"\n{now:%H:%M:%S} block {blk:,}  ETH ${eth_usd:,.2f}  gas+tip ${cost_usd:.2f}  "
+              f"best paper trade per exchange at ${big:.0f} (TEST, not real money):", flush=True)
+        for net, ex, fee, mk, d, a_ in board:
+            print(f"  {ex:<12} fee {fee:5.3f}%  {net:+8.2f} $  {mk} | {d} | paper total ${a_['pnl']:+.2f} "
+                  f"({a_['trades']} trades)", flush=True)
         if LOOP <= 0:
             break
         time.sleep(LOOP)
