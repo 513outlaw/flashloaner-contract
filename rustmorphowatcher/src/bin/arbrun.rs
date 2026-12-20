@@ -3,7 +3,8 @@
 //!
 //! Two loops, pick with MODE (backrun | block | both, default both):
 //!   block   : every new block, eth_call quote() on YOUR deployed contracts for every pair, both
-//!             directions, every size. Fires go() through Flashbots Protect if the profit rule holds.
+//!             directions, every size, 2-pool round trips and 3-pool loops. Fires go() as a private bundle
+//!             to builders (BLOCK_SEND, default bundle) if the profit rule holds.
 //!   backrun : watches the mempool. When a pending tx names one of our tokens/pools, simulates
 //!             [their tx, our quote()] with eth_simulateV1 and, if it pays, sends the bundle
 //!             [their tx, our go()] to builders. Their tx ALWAYS goes first and unchanged.
@@ -25,6 +26,7 @@
 //!   AUTO_EXECUTE=true   MIN_PROFIT_PCT 0.3  MIN_PROFIT_USD 0  TIP_SHARE 0.5  DAILY_LOSS_CAP_USD 500
 //!   PRIORITY_GWEI 1  SEND_RPC_URL (default https://rpc.flashbots.net/fast)  BUILDER_URLS (comma list)
 //!   WEETH_SIZES_ETH WSTETH_SIZES_ETH CBBTC_SIZES_BTC V3_SIZES_USD  VERBOSE=1  PENDING_BLOCKS 25
+//!   TRIANGLES TRI_TOP TRI_MAX_JOBS REFINE_TOP REFINE_FACTORS BLOCK_SEND PEG_MIN_DEV_PCT (see arb.env.example)
 use k256::ecdsa::{RecoveryId, SigningKey};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -324,6 +326,10 @@ const USDG: &str = "0xe343167631d89b6ffc58b88d6b7fb0228795491d";
 const WSTETH: &str = "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0";
 const WEETH: &str = "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee";
 const CBBTC: &str = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf";
+const DAI: &str = "0x6b175474e89094c44da98b954eedeac495271d0f";
+const EURC: &str = "0x1abaea1f7c830bd89acc67ec4af516284b1bc33c"; // symbol() = "EURC", checked 2026-12-20
+/// Chainlink EUR / USD feed (description() = "EUR / USD", checked 2026-12-20), 8 decimals
+const CHAINLINK_EUR_USD: &str = "0xb49f677943bc038e9857d61e7d053caa2c1734c1";
 const UNI_V3_FACTORY: &str = "0x1f98431c8ad98523631ae4a59f267346ea31f984";
 const UNI_V3_WBTC_WETH_005: &str = "0x4585fe77225b41b697c938b018e2ac67ac5a20c0"; // token0 WBTC, token1 WETH
 const UNI_V3_USDC_WETH_005: &str = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640"; // token0 USDC, token1 WETH
@@ -364,6 +370,14 @@ fn gas_guess(pair: &str) -> f64 {
         "Multi" => 380_000.0,
         _ => 400_000.0,
     }
+}
+/// Gas guess for one job: a route with more than 2 swaps costs ~130K gas per extra swap
+fn job_gas(j: &Job) -> f64 {
+    let extra = match &j.go {
+        Go::Route { legs, .. } => legs.len().saturating_sub(2) as f64,
+        _ => 0.0,
+    };
+    gas_guess(j.pair) + extra * envf("GAS_PER_EXTRA_LEG", 130_000.0)
 }
 /// Tokens/pools whose appearance in pending calldata (or as tx.to) triggers a back-run simulation
 fn watch_addrs(pair: &str) -> Vec<&'static str> {
@@ -465,6 +479,31 @@ impl Job {
             }
         }
     }
+    /// The same MultiTokenArb trade at another loan size (None for the single-pair contracts)
+    fn rescale(&self, s: &Sels, new_amt: u128) -> Option<Job> {
+        if new_amt == 0 {
+            return None;
+        }
+        let mut j = self.clone();
+        match &mut j.go {
+            Go::Multi { loan, other, amt, x, y } => {
+                *amt = new_amt;
+                let legs = [Leg { v: x, tin: loan, tout: other, amount_in: new_amt }, Leg { v: y, tin: other, tout: loan, amount_in: 0 }];
+                j.quote_data = format!("0x{}{}", s.m_quote, multi_args(loan, new_amt, &legs, None));
+            }
+            Go::Route { loan, amt, legs } => {
+                *amt = new_amt;
+                j.quote_data = format!("0x{}{}", s.m_quote, multi_args(loan, new_amt, &route_legs(legs, new_amt), None));
+            }
+            _ => return None,
+        }
+        let ratio = new_amt as f64 / match &self.go {
+            Go::Multi { amt, .. } | Go::Route { amt, .. } => *amt as f64,
+            _ => 1.0,
+        };
+        j.label = format!("{} x{ratio:.2} size", self.label);
+        Some(j)
+    }
     /// (loan, back) in loan-token units, from the contract's revert data
     fn decode(&self, s: &Sels, d: &str) -> Option<(u128, u128)> {
         let want = match self.dec {
@@ -516,7 +555,7 @@ const SUSHI_V3_FACTORY: &str = "0xbaceb8ec6b9355dfc0269c18bac9d6e2bdc29c4f";
 const PANCAKE_V3_FACTORY: &str = "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865";
 const LINK: &str = "0x514910771af9ca656af840dff83e8264ecf986ca";
 const AAVE: &str = "0x7fc66500c84a76ad7e9c93437bfc5ac33e2ddae9";
-const DEFAULT_MULTI_TOKENS: [&str; 8] = [WETH, USDC, USDT, WBTC, CBBTC, WSTETH, LINK, AAVE];
+const DEFAULT_MULTI_TOKENS: [&str; 10] = [WETH, USDC, USDT, WBTC, CBBTC, WSTETH, LINK, AAVE, DAI, EURC];
 
 /// One pool on one exchange, in MultiTokenArb's Step terms
 #[derive(Clone, Debug)]
@@ -552,6 +591,8 @@ fn sym(t: &str) -> String {
         WEETH => "weETH".into(),
         LINK => "LINK".into(),
         AAVE => "AAVE".into(),
+        DAI => "DAI".into(),
+        EURC => "EURC".into(),
         _ => format!("{}..", &t[..8]),
     }
 }
@@ -863,15 +904,10 @@ fn multi_probes(m: &Multi, s: &Sels, prices: &HashMap<String, f64>, sizes: &[f64
     }
     out
 }
-/// Stage 2: exact round trips (borrow -> buy on x -> sell on y -> repay) for the TOP_BUY venues that
-/// paid most in stage 1, selling back on every other venue. Same idea as scripts/alldex.py.
-/// To save node requests, a round trip is quoted exactly only if stage 1 already says it can come
-/// near the trigger: stage 1 also sold the other token (same ETH size) on every venue, so
-/// back on y ~= got on x * (y's rate for other -> loan). Kept if that estimate >= min_pct - EST_MARGIN_PCT.
-fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs: &[String], top_buy: usize, min_pct: f64) -> Vec<Job> {
-    let margin = envf("EST_MARGIN_PCT", 0.25);
-    // (pair, token sold, ETH size) -> venue -> (got, sold): the rate for selling that token on that venue
-    let mut rate: HashMap<(usize, String, u64), HashMap<usize, (i128, u128)>> = HashMap::new();
+/// (pair, token sold, ETH size) -> venue -> (got, sold): what selling that token on that venue paid in stage 1
+type Rates = HashMap<(usize, String, u64), HashMap<usize, (i128, u128)>>;
+fn probe_rates(s: &Sels, probes: &[Probe], revs: &[String]) -> Rates {
+    let mut rate: Rates = HashMap::new();
     for (p, d) in probes.iter().zip(revs) {
         let Some(body) = d.strip_prefix("0x").and_then(|b| b.strip_prefix(s.e_mquote.as_str())) else { continue };
         let got = decode_mquote(body).and_then(|q| q.into_iter().find(|(t, _)| *t == p.other).map(|x| x.1)).unwrap_or(0);
@@ -879,6 +915,63 @@ fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs
             rate.entry((p.pi, p.loan.clone(), p.eth.to_bits())).or_default().insert(p.vi, (got, p.amt));
         }
     }
+    rate
+}
+
+// ---------------------------------------------------------------- peg pairs
+/// Pairs that should trade at a known rate. A pool that pays MORE than the peg for a token, after its
+/// own fee and slippage at our size (that is what the one-leg quote measures), is off the peg by more
+/// than its fee: it gets an exact round trip against EVERY other pool for the pair, every block,
+/// whatever the stage-1 estimate says. The exact quote and the 0.3% net rule still decide.
+///   USDC/USDT, DAI/USDC, DAI/USDT, WBTC/cbBTC: 1
+///   wstETH/WETH: wstETH.stEthPerToken() at this block (treats 1 stETH = 1 ETH; that is only the yardstick)
+///   EURC/USDC, EURC/USDT: Chainlink EUR / USD at this block
+fn peg_pairs() -> Vec<(&'static str, &'static str)> {
+    vec![(USDC, USDT), (DAI, USDC), (DAI, USDT), (WBTC, CBBTC), (WSTETH, WETH), (EURC, USDC), (EURC, USDT)]
+}
+/// Pegs at one block: (a, b) -> how many b one a should buy (human units), both orders
+type Pegs = HashMap<(String, String), f64>;
+fn read_pegs(rpc: &Rpc, tag: &str) -> Pegs {
+    let mut out = Pegs::new();
+    let r = rpc
+        .batch(vec![
+            ("eth_call", json!([{"to": WSTETH, "data": format!("0x{}", sel("stEthPerToken()"))}, tag])),
+            ("eth_call", json!([{"to": CHAINLINK_EUR_USD, "data": format!("0x{}", sel("latestRoundData()"))}, tag])),
+        ])
+        .unwrap_or_default();
+    let word = |i: usize, k: usize| r.get(i).and_then(|x| x["result"].as_str()).map(strip).and_then(|h| h.get(k * 64..k * 64 + 64)).map(word_f64);
+    let st = word(0, 0).map(|x| x / 1e18).filter(|x| (0.5..5.0).contains(x));
+    let eur = word(1, 1).map(|x| x / 1e8).filter(|x| (0.5..3.0).contains(x));
+    for (a, b) in peg_pairs() {
+        let p = match (a, b) {
+            (WSTETH, _) => st,
+            (EURC, _) => eur,
+            _ => Some(1.0),
+        };
+        if let Some(p) = p {
+            out.insert((a.to_string(), b.to_string()), p);
+            out.insert((b.to_string(), a.to_string()), 1.0 / p);
+        }
+    }
+    out
+}
+/// How far selling `amt` of `tin` for `got` of `tout` is above (+) or below (-) the peg, in %
+fn peg_dev_pct(m: &Multi, pegs: &Pegs, tin: &str, tout: &str, amt: u128, got: i128) -> Option<f64> {
+    let peg = *pegs.get(&(tin.to_string(), tout.to_string()))?;
+    let (di, d_o) = (m.tokens.get(tin)?.1, m.tokens.get(tout)?.1);
+    let human = (got as f64 / 10f64.powi(d_o)) / (amt as f64 / 10f64.powi(di));
+    Some((human / peg - 1.0) * 100.0)
+}
+
+/// Stage 2: exact round trips (borrow -> buy on x -> sell on y -> repay) for the TOP_BUY venues that
+/// paid most in stage 1, selling back on every other venue. Same idea as scripts/alldex.py.
+/// To save node requests, a round trip is quoted exactly only if stage 1 already says it can come
+/// near the trigger: stage 1 also sold the other token (same ETH size) on every venue, so
+/// back on y ~= got on x * (y's rate for other -> loan). Kept if that estimate >= min_pct - EST_MARGIN_PCT.
+/// Peg pairs: every venue that pays above the peg is a buy venue too, and skips the estimate filter.
+fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs: &[String], top_buy: usize, min_pct: f64, pegs: &Pegs) -> Vec<Job> {
+    let margin = envf("EST_MARGIN_PCT", 0.25);
+    let rate = probe_rates(s, probes, revs);
     let mut groups: Vec<((usize, String, u128), Vec<(i128, usize)>)> = Vec::new();
     for (p, d) in probes.iter().zip(revs) {
         let key = (p.pi, p.loan.clone(), p.amt);
@@ -903,21 +996,29 @@ fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs
         let other = probe.other.clone();
         let (ls, os) = (&m.tokens[&loan].0, &m.tokens[&other].0);
         let back_rates = rate.get(&(pi, other.clone(), probe.eth.to_bits()));
-        for &(got_x, xi) in ranked.iter().take(top_buy) {
+        for (rank, &(got_x, xi)) in ranked.iter().enumerate() {
+            let dev = peg_dev_pct(m, pegs, &loan, &other, amt, got_x);
+            let off_peg = dev.is_some_and(|d| d > envf("PEG_MIN_DEV_PCT", 0.0));
+            if rank >= top_buy && !off_peg {
+                continue;
+            }
+            if off_peg && dev.is_some_and(|d| d >= envf("PEG_LOG_PCT", 0.1)) {
+                log(&format!("PEG {ls}/{os}: {} pays {:+.3}% vs peg selling {} ETH of {ls}", pr.venues[xi].name, dev.unwrap_or(0.0), probe.eth));
+            }
             for (yi, y) in pr.venues.iter().enumerate() {
                 if yi == xi {
                     continue;
                 }
                 let Some(&(got_y, sold_y)) = back_rates.and_then(|r| r.get(&yi)) else { continue };
                 let est_pct = (got_x as f64 * got_y as f64 / sold_y as f64 / amt as f64 - 1.0) * 100.0;
-                if est_pct < min_pct - margin {
+                if !off_peg && est_pct < min_pct - margin {
                     continue;
                 }
                 let x = &pr.venues[xi];
                 let legs = [Leg { v: x, tin: &loan, tout: &other, amount_in: amt }, Leg { v: y, tin: &other, tout: &loan, amount_in: 0 }];
                 jobs.push(Job {
                     pair: "Multi",
-                    label: format!("{ls}->{os} on {} / back on {} ({} ETH of {ls})", x.name, y.name, probe.eth),
+                    label: format!("{}{ls}->{os} on {} / back on {} ({} ETH of {ls})", if off_peg { "peg " } else { "" }, x.name, y.name, probe.eth),
                     contract: contract.to_string(),
                     quote_data: format!("0x{}{}", s.m_quote, multi_args(&loan, amt, &legs, None)),
                     dec: Dec::Multi,
@@ -930,6 +1031,109 @@ fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs
         }
     }
     jobs
+}
+
+// ---------------------------------------------------------------- 3-pool loops (A -> B -> C -> A)
+/// Every token triangle the pool list allows: (pair A/B, pair B/C, pair C/A) as pair indexes, for each
+/// start token A and both directions (A->B->C->A and A->C->B->A are both listed).
+fn triangles(m: &Multi) -> Vec<(String, String, String, usize, usize, usize)> {
+    let idx: HashMap<(String, String), usize> = m.pairs.iter().enumerate().flat_map(|(i, p)| [((p.a.clone(), p.b.clone()), i), ((p.b.clone(), p.a.clone()), i)]).collect();
+    let toks: Vec<&String> = m.tokens.keys().collect();
+    let mut out = Vec::new();
+    for a in &toks {
+        for b in &toks {
+            for c in &toks {
+                if a == b || b == c || a == c {
+                    continue;
+                }
+                if let (Some(&ab), Some(&bc), Some(&ca)) = (idx.get(&((*a).clone(), (*b).clone())), idx.get(&((*b).clone(), (*c).clone())), idx.get(&((*c).clone(), (*a).clone()))) {
+                    out.push(((*a).clone(), (*b).clone(), (*c).clone(), ab, bc, ca));
+                }
+            }
+        }
+    }
+    out
+}
+/// Pairs to quote this block: the ones that moved, plus every peg pair, plus (with TRIANGLES on)
+/// every pair that closes a triangle with a moved pair, so the loop has all three legs' rates.
+fn expand_only(m: &Multi, only: &HashSet<usize>) -> HashSet<usize> {
+    let mut out = only.clone();
+    for (i, p) in m.pairs.iter().enumerate() {
+        if peg_pairs().iter().any(|(a, b)| (p.a == *a && p.b == *b) || (p.a == *b && p.b == *a)) {
+            out.insert(i);
+        }
+    }
+    if triangles_on() {
+        for (_, _, _, ab, bc, ca) in triangles(m) {
+            if only.contains(&ab) || only.contains(&bc) || only.contains(&ca) {
+                out.extend([ab, bc, ca]);
+            }
+        }
+    }
+    out
+}
+fn triangles_on() -> bool {
+    env::var("TRIANGLES").map(|v| v != "0").unwrap_or(true)
+}
+/// Stage 2b: borrow A, sell on a pool of A/B, sell all B on a pool of B/C, sell all C on a pool of C/A,
+/// repay. Stage 1 already sold every token on every pool at the same ETH size, so the loop's estimate is
+/// rate(A->B) * rate(B->C) * rate(C->A). The TRI_TOP best pools per leg are combined (default 2 = 8
+/// combinations per loop), and a loop is quoted exactly only if its estimate >= min_pct - EST_MARGIN_PCT.
+fn multi_triangles(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs: &[String], min_pct: f64) -> Vec<Job> {
+    if !triangles_on() {
+        return Vec::new();
+    }
+    let margin = envf("EST_MARGIN_PCT", 0.25);
+    let top = envf("TRI_TOP", 2.0).max(1.0) as usize;
+    let max_jobs = envf("TRI_MAX_JOBS", 60.0) as usize;
+    let rate = probe_rates(s, probes, revs);
+    let best = |pi: usize, t: &str, eth: u64| -> Vec<(usize, f64)> {
+        let Some(r) = rate.get(&(pi, t.to_string(), eth)) else { return Vec::new() };
+        let mut v: Vec<(usize, f64)> = r.iter().map(|(vi, (g, s))| (*vi, *g as f64 / *s as f64)).collect();
+        v.sort_by(|x, y| y.1.total_cmp(&x.1));
+        v.truncate(top);
+        v
+    };
+    let mut cands: Vec<(f64, Job)> = Vec::new();
+    for (a, b, c, ab, bc, ca) in triangles(m) {
+        let sizes: Vec<&Probe> = {
+            let mut seen = HashSet::new();
+            probes.iter().filter(|p| p.pi == ab && p.loan == a && seen.insert(p.eth.to_bits())).collect()
+        };
+        for p in sizes {
+            let eth = p.eth.to_bits();
+            let (l1, l2, l3) = (best(ab, &a, eth), best(bc, &b, eth), best(ca, &c, eth));
+            for &(x, r1) in &l1 {
+                for &(y, r2) in &l2 {
+                    for &(z, r3) in &l3 {
+                        let est_pct = (r1 * r2 * r3 - 1.0) * 100.0;
+                        if est_pct < min_pct - margin {
+                            continue;
+                        }
+                        let (vx, vy, vz) = (&m.pairs[ab].venues[x], &m.pairs[bc].venues[y], &m.pairs[ca].venues[z]);
+                        let legs = vec![(vx.clone(), a.clone(), b.clone()), (vy.clone(), b.clone(), c.clone()), (vz.clone(), c.clone(), a.clone())];
+                        let (sa, sb, sc) = (&m.tokens[&a].0, &m.tokens[&b].0, &m.tokens[&c].0);
+                        cands.push((
+                            est_pct,
+                            Job {
+                                pair: "Multi",
+                                label: format!("loop {sa}->{sb}->{sc}->{sa} on {} / {} / {} ({} ETH of {sa})", vx.name, vy.name, vz.name, p.eth),
+                                contract: contract.to_string(),
+                                quote_data: format!("0x{}{}", s.m_quote, multi_args(&a, p.amt, &route_legs(&legs, p.amt), None)),
+                                dec: Dec::Multi,
+                                tok: Tok::Unit(p.unit),
+                                go: Go::Route { loan: a.clone(), amt: p.amt, legs },
+                                v3_idx: None,
+                                multi_idx: Some(ab),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    cands.sort_by(|x, y| y.0.total_cmp(&x.0));
+    cands.into_iter().take(max_jobs).map(|x| x.1).collect()
 }
 
 struct Cfg {
@@ -1267,6 +1471,8 @@ struct Head {
     usd: f64,
     /// ETH per smallest unit, for MultiTokenArb tokens
     prices: HashMap<String, f64>,
+    /// peg rates at this block (peg pairs)
+    pegs: Pegs,
 }
 /// Jobs for this head: the single-pair contracts plus, if set, MultiTokenArb (optionally only some pairs)
 /// `quote` runs a list of (from, to, data) quotes and returns each one's revert data ("" if none).
@@ -1274,11 +1480,13 @@ type QuoteRunner<'a> = &'a dyn Fn(Vec<(String, String, String)>) -> Vec<String>;
 fn all_jobs(sh: &Shared, h: &Head, t: &Trig, only_multi: Option<&HashSet<usize>>, quote: QuoteRunner) -> Vec<Job> {
     let mut jobs = make_jobs(&sh.cfg, &sh.s, &sh.v3_pools, h.btc_eth, h.usd);
     if let (Some(m), Some(c)) = (&sh.multi, sh.cfg.contracts.iter().find(|(p, _)| *p == "Multi")) {
-        let probes = multi_probes(m, &sh.s, &h.prices, &t.sizes_eth, only_multi);
+        let wide = only_multi.map(|o| expand_only(m, o));
+        let probes = multi_probes(m, &sh.s, &h.prices, &t.sizes_eth, wide.as_ref());
         if !probes.is_empty() {
             let from = sh.owners["Multi"].clone();
             let revs = quote(probes.iter().map(|p| (from.clone(), c.1.clone(), p.data.clone())).collect());
-            jobs.extend(multi_round_trips(m, &c.1, &sh.s, &probes, &revs, t.top_buy, t.min_pct));
+            jobs.extend(multi_round_trips(m, &c.1, &sh.s, &probes, &revs, t.top_buy, t.min_pct, &h.pegs));
+            jobs.extend(multi_triangles(m, &c.1, &sh.s, &probes, &revs, t.min_pct));
         }
     }
     jobs
@@ -1328,11 +1536,11 @@ fn read_head(sh: &Shared, tag: &str) -> Result<Head, String> {
     if bn == 0 {
         return Err(format!("no block at {tag}: {}", r[0]));
     }
-    let prices = match &sh.multi {
-        Some(m) => multi_prices(&sh.rpc, &sh.s, m, &format!("0x{bn:x}")),
-        None => HashMap::new(),
+    let (prices, pegs) = match &sh.multi {
+        Some(m) => (multi_prices(&sh.rpc, &sh.s, m, &format!("0x{bn:x}")), read_pegs(&sh.rpc, &format!("0x{bn:x}"))),
+        None => (HashMap::new(), Pegs::new()),
     };
-    Ok(Head { bn, base: hex_u128(&b["baseFeePerGas"]), btc_eth: wbtc_in_eth(sqrt_p(&r[1])), usd: eth_usd(sqrt_p(&r[2])), prices })
+    Ok(Head { bn, base: hex_u128(&b["baseFeePerGas"]), btc_eth: wbtc_in_eth(sqrt_p(&r[1])), usd: eth_usd(sqrt_p(&r[2])), prices, pegs })
 }
 
 const V4_POOL_MANAGER: &str = "0x000000000004444c5dc75cb358380d2e3de08a90";
@@ -1489,7 +1697,41 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
     }
     let mut jobs = all_jobs(sh, &h, &t, only.as_ref(), &runner);
     jobs.extend(route_jobs(sh, &h, &moved_routes));
-    let resps = sh.rpc.batch(jobs.iter().map(|j| ("eth_call", json!([{"from": sh.owners[j.pair], "to": j.contract, "data": j.quote_data}, tag]))).collect())?;
+    let mut resps = sh.rpc.batch(jobs.iter().map(|j| ("eth_call", json!([{"from": sh.owners[j.pair], "to": j.contract, "data": j.quote_data}, tag]))).collect())?;
+    // Size each trade to its pools: the REFINE_TOP trades that came back with the most gross % (before
+    // gas) are quoted again at REFINE_FACTORS x their size, so a thin pool gets a small trade
+    // ($50-$2K) and a deep one a big one. All sizes are exact on-chain quotes; the best net wins below.
+    let refine_top = envf("REFINE_TOP", 4.0) as usize;
+    if refine_top > 0 {
+        let mut ranked: Vec<(f64, usize)> = jobs
+            .iter()
+            .zip(&resps)
+            .enumerate()
+            .filter_map(|(i, (j, r))| {
+                let (loan, back) = j.decode(s, &revert_data(r).unwrap_or_default())?;
+                (back > loan && loan > 0).then(|| ((back - loan) as f64 / loan as f64, i))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let factors = floats("REFINE_FACTORS", "0.02,0.05,0.1,0.25,0.5,2,4");
+        let more: Vec<Job> = ranked
+            .iter()
+            .take(refine_top)
+            .flat_map(|&(_, i)| {
+                let j = &jobs[i];
+                let amt = match &j.go {
+                    Go::Multi { amt, .. } | Go::Route { amt, .. } => *amt,
+                    _ => 0,
+                };
+                factors.iter().filter_map(|f| j.rescale(s, (amt as f64 * f) as u128)).collect::<Vec<_>>()
+            })
+            .collect();
+        if !more.is_empty() {
+            let r2 = sh.rpc.batch(more.iter().map(|j| ("eth_call", json!([{"from": sh.owners[j.pair], "to": j.contract, "data": j.quote_data}, tag]))).collect())?;
+            jobs.extend(more);
+            resps.extend(r2);
+        }
+    }
     let mut best: Option<(usize, u128, u128, f64, f64, f64)> = None; // job, loan, back, net, loan_eth, gas_eth
     let mut closest: Option<(usize, f64, f64)> = None;
     for (i, (j, r)) in jobs.iter().zip(&resps).enumerate() {
@@ -1500,7 +1742,7 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
             }
             continue; // pool reverted (e.g. not enough liquidity at this size)
         };
-        let gas_eth = gas_guess(j.pair) * gas_price as f64 / 1e18;
+        let gas_eth = job_gas(j) * gas_price as f64 / 1e18;
         let (gross, loan_eth) = j.value_eth(loan, back, h.btc_eth);
         let net = gross - gas_eth;
         let pct = if loan_eth > 0.0 { 100.0 * net / loan_eth } else { 0.0 };
@@ -1566,10 +1808,26 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
     let nonce = hex_u128(&sh.rpc.call("eth_getTransactionCount", json!([sender, "pending"]))?);
     let raw = sign_1559(key, sh.chain_id, nonce, prio, h.base * 2 + prio, gas_limit, &j.contract, &data);
     log(&format!("tip {tip_eth:.6} ETH = priority {:.3} gwei; we keep {:+.6} ETH (${:+.2})", prio as f64 / 1e9, real_net - tip_eth, (real_net - tip_eth) * h.usd));
-    let hash = sh.rpc.call_at(&cfg.send_rpc, "eth_sendRawTransaction", json!([raw]))?;
-    let hash = hash.as_str().unwrap_or("").to_string();
-    log(&format!("SENT {hash} go() on {} minProfit {minp}", j.contract));
-    st.2 = Some((hash, h.base + prio, h.usd, bn));
+    // BLOCK_SEND: bundle (default) = private bundle [our go()] to every builder in BUILDER_URLS
+    // (Flashbots, beaver, Titan, rsync) for the next 2 blocks; a bundle that would revert is simply
+    // not included, so it costs nothing. protect = Flashbots Protect (SEND_RPC_URL). both = both.
+    let how = env::var("BLOCK_SEND").unwrap_or_else(|_| "bundle".into()).to_lowercase();
+    let hash = format!("0x{}", hex::encode(keccak(&hex::decode(strip(&raw)).unwrap_or_default())));
+    if how == "bundle" || how == "both" {
+        for blk in [bn + 1, bn + 2] {
+            let res = send_bundle(sh, &[raw.clone()], blk);
+            log(&format!("bundle for block {blk}: {}", res.iter().map(|(u, r)| format!("{}: {}", u.trim_start_matches("https://"), r)).collect::<Vec<_>>().join("; ")));
+        }
+    }
+    if how == "protect" || how == "both" {
+        let r = sh.rpc.call_at(&cfg.send_rpc, "eth_sendRawTransaction", json!([raw]))?;
+        log(&format!("protect: {}", r.as_str().unwrap_or("")));
+    }
+    log(&format!("SENT {hash} go() on {} minProfit {minp} via {how}", j.contract));
+    // a bundle that misses its 2 blocks is gone: stop waiting for it after 3 blocks
+    // (the receipt check drops a tx once bn - at > PENDING_BLOCKS)
+    let at = if how == "bundle" { bn.saturating_sub(cfg.pending_blocks.saturating_sub(3)) } else { bn };
+    st.2 = Some((hash, h.base + prio, h.usd, at));
     Ok(())
 }
 
@@ -1686,7 +1944,7 @@ fn backrun_loop(sh: Arc<Shared>) {
     let me = sh.key.as_ref().map(addr_of);
     let mut seen: HashSet<String> = HashSet::new();
     let (mut n_pending, mut n_matched, mut n_sims, mut n_sent) = (0u64, 0u64, 0u64, 0u64);
-    let mut head = Head { bn: 0, base: 0, btc_eth: 0.0, usd: 0.0, prices: HashMap::new() };
+    let mut head = Head { bn: 0, base: 0, btc_eth: 0.0, usd: 0.0, prices: HashMap::new(), pegs: Pegs::new() };
     let mut head_at = Instant::now() - Duration::from_secs(10);
     loop {
         let (mut ws, _) = match tungstenite::connect(ws_url.as_str()) {
@@ -1826,7 +2084,7 @@ fn backrun_loop(sh: Arc<Shared>) {
                 }
                 let Some((loan, back)) = j.decode(s, &d) else { continue };
                 let (gross, loan_eth) = j.value_eth(loan, back, head.btc_eth);
-                let gas_eth = gas_guess(j.pair) * 1.2 * (next_base + t.prio_wei) as f64 / 1e18;
+                let gas_eth = job_gas(j) * 1.2 * (next_base + t.prio_wei) as f64 / 1e18;
                 let pre_tip = gross - gas_eth;
                 let tip = (t.tip_share * pre_tip).max(0.0);
                 let net = pre_tip - tip;
@@ -1866,7 +2124,7 @@ fn backrun_loop(sh: Arc<Shared>) {
             // builders drop the bundle: a bad trade is never mined.
             let need = loan_eth * t.min_pct / 100.0 + gas_eth + tip;
             let minp = j.to_loan_units(need, head.btc_eth);
-            let gas_limit = (gas_guess(j.pair) * 1.2) as u128;
+            let gas_limit = (job_gas(j) * 1.2) as u128;
             let prio = t.prio_wei + (tip * 1e18 / gas_limit as f64) as u128;
             let sender = addr_of(key);
             let nonce = match sh.rpc.call("eth_getTransactionCount", json!([sender, "latest"])) {
@@ -2042,7 +2300,7 @@ mod tests {
         let pr = rpc.batch(probes.iter().map(|p| call(&p.data)).collect()).unwrap();
         let revs: Vec<String> = pr.iter().map(|r| revert_data(r).unwrap_or_default()).collect();
         println!("stage 1: {} one-leg quotes", probes.len());
-        let jobs = multi_round_trips(&m, fake, &s, &probes, &revs, t.top_buy, -100.0); // -100 = no pre-filter: quote every round trip
+        let jobs = multi_round_trips(&m, fake, &s, &probes, &revs, t.top_buy, -100.0, &Pegs::new()); // -100 = no pre-filter: quote every round trip
         let resps = rpc.batch(jobs.iter().map(|j| call(&j.quote_data)).collect()).unwrap();
         let mut ok = 0;
         for (j, r) in jobs.iter().zip(&resps) {
@@ -2074,6 +2332,94 @@ mod tests {
         // Quote(address[],int256[]) with a negative delta
         let body = format!("{}{}{}{}{}{}{}{}", w(0x40), w(0xa0), w(2), wa(WETH), wa(USDC), w(2), w(7), "f".repeat(63) + "d");
         assert_eq!(decode_mquote(&body), Some(vec![(WETH.to_string(), 7), (USDC.to_string(), -3)]));
+    }
+    fn fake_multi() -> Multi {
+        let v = |n: &str| Venue { name: n.into(), dex: 0, pool: format!("0x{:0>40}", n.len()), config: w(0), native: false };
+        let mut tokens = HashMap::new();
+        for (t, d) in [(WETH, 18), (USDC, 6), (USDT, 6), (EURC, 6)] {
+            tokens.insert(t.to_string(), (sym(t), d));
+        }
+        let pairs = vec![
+            MultiPair { a: WETH.into(), b: USDC.into(), venues: vec![v("a"), v("bb")] },
+            MultiPair { a: USDC.into(), b: USDT.into(), venues: vec![v("ccc"), v("dddd")] },
+            MultiPair { a: USDT.into(), b: WETH.into(), venues: vec![v("eeeee"), v("ffffff")] },
+            MultiPair { a: EURC.into(), b: USDC.into(), venues: vec![v("g"), v("hh")] },
+        ];
+        Multi { tokens, pairs, price_pool: HashMap::new() }
+    }
+    #[test]
+    fn triangles_both_ways_every_start() {
+        let m = fake_multi();
+        let tr = triangles(&m);
+        // WETH/USDC/USDT is the only loop: 3 start tokens x 2 directions
+        assert_eq!(tr.len(), 6);
+        assert!(tr.iter().any(|t| t.0 == WETH && t.1 == USDC && t.2 == USDT));
+        assert!(tr.iter().any(|t| t.0 == WETH && t.1 == USDT && t.2 == USDC));
+        assert!(tr.iter().any(|t| t.0 == USDT && t.1 == USDC && t.2 == WETH));
+        // a moved USDC/USDT pool pulls in the other two legs; peg pairs (USDC/USDT, EURC/USDC) are always in
+        let only: HashSet<usize> = [1].into_iter().collect();
+        let e = expand_only(&m, &only);
+        assert_eq!(e, [0, 1, 2, 3].into_iter().collect());
+    }
+    #[test]
+    fn triangle_jobs_from_stage1_rates() {
+        let m = fake_multi();
+        let s = sels();
+        let mut prices = HashMap::new();
+        prices.insert(WETH.to_string(), 1e-18);
+        prices.insert(USDC.to_string(), 1.0 / 3000.0 * 1e-6);
+        prices.insert(USDT.to_string(), 1.0 / 3000.0 * 1e-6);
+        prices.insert(EURC.to_string(), 1.15 / 3000.0 * 1e-6);
+        let probes = multi_probes(&m, &s, &prices, &[1.0], None);
+        // fake stage-1 answers: every pool fair, except WETH->USDC on pool "bb" pays 1% more
+        let revs: Vec<String> = probes
+            .iter()
+            .map(|p| {
+                let fair = (p.amt as f64 * prices[&p.loan] / prices[&p.other]) as i128;
+                let got = if p.loan == WETH && p.other == USDC && p.vi == 1 { fair * 101 / 100 } else { fair };
+                format!("0x{}{}{}{}{}{}{}{}", s.e_mquote, w(0x40), w(0xa0), w(2), wa(&p.loan), wa(&p.other), w(2), "f".repeat(64)) + &w(got as u128)
+            })
+            .collect();
+        let jobs = multi_triangles(&m, "0x00000000000000000000000000000000000a4b1e", &s, &probes, &revs, 0.3);
+        assert!(!jobs.is_empty());
+        // the loop that sells WETH on "bb" shows up from every start token, only in that direction
+        assert_eq!(jobs.len(), 12);
+        assert!(jobs.iter().all(|j| j.label.contains("WETH->USDC") && j.label.contains("bb")));
+        let j0 = jobs.iter().find(|j| j.label.starts_with("loop WETH")).unwrap();
+        let Go::Route { legs, amt, .. } = &j0.go else { panic!() };
+        assert_eq!(legs.len(), 3);
+        assert!((*amt as f64 - 1e18).abs() < 1e3);
+        assert!(job_gas(j0) > gas_guess("Multi"));
+        // resize keeps the route, changes the first leg's exact amount
+        let half = j0.rescale(&s, amt / 2).unwrap();
+        assert!(half.quote_data.contains(&w(amt / 2)));
+        assert!(half.label.ends_with("x0.50 size"));
+    }
+    /// 3-leg loop encoding = eth_abi's (this exact calldata was quoted on the deployed ETH MultiTokenArb
+    /// 0x0e5660DCB9edc930b6fCF3F46e7c2c48541766E9 at block 26,669,560: Quote came back, -0.000590 ETH)
+    #[test]
+    fn loop_encoding_matches_eth_abi() {
+        let v = |p: &str| Venue { name: "u".into(), dex: 0, pool: p.into(), config: w(0), native: false };
+        let legs = vec![
+            (v("0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640"), WETH.to_string(), USDC.to_string()),
+            (v("0x3416cf6c708da44db2624d63ea0aaef7113527c6"), USDC.to_string(), USDT.to_string()),
+            (v("0x11b815efb8f581194ae79006d24e0d814b7697f6"), USDT.to_string(), WETH.to_string()),
+        ];
+        let amt = 500_000_000_000_000_000u128;
+        let d = format!("0x{}{}", sels().m_quote, multi_args(WETH, amt, &route_legs(&legs, amt), None));
+        assert!(d.starts_with("0x8340a95f"));
+        assert_eq!(d.len(), 2 + 8 + 64 * (2 + 3 + 1 + 24));
+        assert!(d.ends_with("11b815efb8f581194ae79006d24e0d814b7697f6000000000000000000000000dac17f958d2ee523a2206206994597c13d831ec7000000000000000000000000c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"));
+    }
+    #[test]
+    fn peg_dev() {
+        let m = fake_multi();
+        let mut pegs = Pegs::new();
+        pegs.insert((EURC.into(), USDC.into()), 1.17);
+        // 100 EURC -> 117.5 USDC is 0.427% above a 1.17 peg
+        let d = peg_dev_pct(&m, &pegs, EURC, USDC, 100_000_000, 117_500_000).unwrap();
+        assert!((d - 0.4274).abs() < 0.001, "{d}");
+        assert!(peg_dev_pct(&m, &pegs, USDC, EURC, 1, 1).is_none()); // only the listed order here
     }
     /// MULTI_POOLS_FILE=pools.json cargo test --bin arbrun v4_ids -- --ignored
     #[test]
