@@ -98,6 +98,20 @@ interface IPoolManager {
     function take(address currency, address to, uint256 amount) external;
 }
 
+interface IMaverickV2Pool {
+    struct SwapParams {
+        uint256 amount;
+        bool tokenAIn;
+        bool exactOutput;
+        int32 tickLimit;
+    }
+
+    function tokenA() external view returns (address);
+    function swap(address recipient, SwapParams memory params, bytes calldata data)
+        external
+        returns (uint256 amountIn, uint256 amountOut);
+}
+
 contract MultiTokenArb {
     /// WETH and the Uni V4 PoolManager differ per chain; set once at deploy from block.chainid.
     /// Morpho, Ekubo core and the Balancer V2 vault have the same address on Ethereum and Base.
@@ -120,6 +134,7 @@ contract MultiTokenArb {
     uint8 public constant DEX_FLUID = 4;
     uint8 public constant DEX_CURVE = 5;
     uint8 public constant DEX_BALANCER_V2 = 6;
+    uint8 public constant DEX_MAVERICK_V2 = 7;
     address public constant BALANCER_V2_VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
 
     /// One token to flash-borrow. (Fields in alphabetical order so the script can read them from JSON.)
@@ -140,7 +155,7 @@ contract MultiTokenArb {
         ///           kind 1 = exchange(uint256,uint256,..) (crypto pools). i/j = coin indexes in the pool.
         ///   Balancer V2: the 32-byte poolId
         bytes32 config;
-        uint8 dex; // 0 Uni V3, 1 Uni V4, 2 Ekubo, 3 Uni V2/Sushi, 4 Fluid, 5 Curve, 6 Balancer V2
+        uint8 dex; // 0 Uni V3, 1 Uni V4, 2 Ekubo, 3 Uni V2/Sushi, 4 Fluid, 5 Curve, 6 Balancer V2, 7 Maverick V2
         uint256 minOut; // revert if this step gives less (0 = no limit; the final profit check still applies)
         bool native; // the pool holds native ETH instead of WETH (contract wraps/unwraps for you)
         address pool; // Uni V3 pool / V2 pair / Fluid pool address; Uni V4 hooks address; Ekubo: unused
@@ -303,6 +318,8 @@ contract MultiTokenArb {
             _curve(s.pool, uint256(s.config), s.tokenIn, amountIn, ethIn);
         } else if (s.dex == DEX_BALANCER_V2) {
             _balancerV2(s.config, ethIn ? address(0) : s.tokenIn, ethOut ? address(0) : s.tokenOut, amountIn);
+        } else if (s.dex == DEX_MAVERICK_V2) {
+            _maverickV2(s.pool, s.tokenIn, amountIn);
         } else {
             revert BadDex(s.dex);
         }
@@ -346,6 +363,40 @@ contract MultiTokenArb {
         }
         if (msg.sender != pool || pool == address(0)) revert BadCaller();
         _transfer(tIn, pool, uint256(d0 > 0 ? d0 : d1));
+    }
+
+    // --- Maverick V2 (pool.swap pays out first, then calls maverickV2SwapCallback for tokenIn)
+
+    function _maverickV2(address pool, address tIn, uint256 amountIn) private {
+        bool tokenAIn = IMaverickV2Pool(pool).tokenA() == tIn;
+        assembly {
+            tstore(0, pool)
+            tstore(1, tIn)
+        }
+        IMaverickV2Pool(pool).swap(
+            address(this),
+            IMaverickV2Pool.SwapParams({
+                amount: amountIn,
+                tokenAIn: tokenAIn,
+                exactOutput: false,
+                tickLimit: tokenAIn ? type(int32).max : type(int32).min
+            }),
+            hex"01"
+        );
+        assembly {
+            tstore(0, 0)
+        }
+    }
+
+    function maverickV2SwapCallback(address, uint256 amountIn, uint256, bytes calldata) external {
+        address pool;
+        address tIn;
+        assembly {
+            pool := tload(0)
+            tIn := tload(1)
+        }
+        if (msg.sender != pool || pool == address(0)) revert BadCaller();
+        _transfer(tIn, pool, amountIn);
     }
 
     // --- Curve (any pool). ETH pools: set native = true; the coin index of ETH is passed as is.
