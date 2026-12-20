@@ -11,6 +11,10 @@ round trip returns at the current block, both directions, several loan sizes:
   WBTC/cbBTC WbtcCbbtcArb         Fluid 0x3c0441b42195f4ad6aa9a0978e06096ea616cda7
                                   vs Uniswap V4 WBTC/cbBTC fee 0.005% tick spacing 1, no hooks
   WBTC/WETH  WbtcWethTwoPoolArb   the two pools baked into YOUR deployed copy (POOL_A buy, POOL_B sell)
+  wstETH     WstethEkuboUniArb    Ekubo V3 ETH/wstETH pool id
+                                  0xb89fdd4fd0d3c76a4fd33d668df345c590e66a33a38d33d1a5fce19b441f31a1
+                                  vs Uniswap V3 wstETH/WETH 0.05% 0xd340b57aacdd10f96fc1cf10e15921936f41e29c
+                                  (quote(), both directions; back-run only, never front-runs anyone)
 
 The two WBTC contracts have no quote(), so the bot eth_calls go() with an impossible minProfit; the
 contract then always reverts NotEnough(...) carrying exactly what the trade would bring back.
@@ -26,6 +30,8 @@ Run (dry run is the default, it never sends anything):
   export WEETH_CONTRACT=0x...                 # each pair is skipped if its contract is not set
   export CBBTC_CONTRACT=0x...
   export WBTCWETH_CONTRACT=0x...
+  export WSTETH_CONTRACT=0x...
+  export V3PAIR_CONTRACT=0x...                # V3PairArb: the bot's WBTC/USDT, ETH/USDC, ETH/USDT, WBTC/ETH, USDC/USDT, USDC/USDG pools
   python3 scripts/morpho_watcher.py
 
 Live:
@@ -42,6 +48,7 @@ Optional env:
   WEETH_SIZES_ETH     default 1,5,10,25,50
   CBBTC_SIZES_BTC     default 0.05,0.25,1,3
   WBTCWETH_SIZES_BTC  default 0.05,0.25,0.45,1   (WETH leg = same value at the Uni V3 0.05% price)
+  WSTETH_SIZES_ETH    default 1,5,10,25,50
   POLL_SECONDS        default 1
   PENDING_BLOCKS      default 25 (a sent tx with no receipt after this many blocks counts as dropped)
 """
@@ -60,6 +67,9 @@ AUTO_EXECUTE = (os.environ.get("AUTO_EXECUTE") or "").lower() == "true"
 MIN_PROFIT_PCT = float(os.environ.get("MIN_PROFIT_PCT") or 0.3)
 DAILY_LOSS_CAP_USD = float(os.environ.get("DAILY_LOSS_CAP_USD") or 500)
 PRIORITY_WEI = int(float(os.environ.get("PRIORITY_GWEI") or 1) * 1e9)
+# Builder tip: this share of the expected net profit is added to the priority fee, so the block builder
+# picks our tx first. Cut back if needed so what is left still meets the MIN_PROFIT_PCT rule.
+TIP_SHARE = float(os.environ.get("TIP_SHARE") or 0.5)
 POLL = float(os.environ.get("POLL_SECONDS") or 1)
 PENDING_BLOCKS = int(os.environ.get("PENDING_BLOCKS") or 25)
 
@@ -71,19 +81,43 @@ def _floats(name, default):
 WEETH_SIZES = _floats("WEETH_SIZES_ETH", "1,5,10,25,50")
 CBBTC_SIZES = _floats("CBBTC_SIZES_BTC", "0.05,0.25,1,3")
 WBTCWETH_SIZES = _floats("WBTCWETH_SIZES_BTC", "0.05,0.25,0.45,1")
+WSTETH_SIZES = _floats("WSTETH_SIZES_ETH", "1,5,10,25,50")
 
 CONTRACTS = {
     "weETH": os.environ.get("WEETH_CONTRACT"),
     "WBTC/cbBTC": os.environ.get("CBBTC_CONTRACT"),
     "WBTC/WETH": os.environ.get("WBTCWETH_CONTRACT"),
+    "wstETH": os.environ.get("WSTETH_CONTRACT"),
+    "V3pairs": os.environ.get("V3PAIR_CONTRACT"),
 }
+
+# ---- V3PairArb: every pool the bot 0x654fae4aa229d104cabead47e56703f58b174be4 swapped in, plus every
+# Uniswap V3 fee tier found at startup (factory getPool). Loan token = first token of each pair.
+WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+USDT = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+WBTC = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+USDG = "0xe343167631d89b6ffc58b88d6b7fb0228795491d"
+DEC = {WETH: 18, USDC: 6, USDT: 6, WBTC: 8, USDG: 6}
+NAME = {WETH: "WETH", USDC: "USDC", USDT: "USDT", WBTC: "WBTC", USDG: "USDG"}
+UNI_V3_FACTORY = "0x1f98431c8ad98523631ae4a59f267346ea31f984"
+V3_PAIRS = [  # (loan token, other token, pools the bot used)
+    (USDT, WBTC, ["0x941ddc62f8699f448e86c798e62520550616503d", "0x56534741cd8b152df6d48adf7ac51f75169a83b2"]),
+    (WETH, USDC, ["0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640", "0xe0554a476a092703abdb3ef35c80e0d76d32939f"]),
+    (WETH, USDT, ["0xc7bbec68d12a0d1830360f8ec58fa599ba1b0e9b"]),
+    (WETH, WBTC, ["0xe6ff8b9a37b0fab776134636d9981aa778c4e718", "0x4585fe77225b41b697c938b018e2ac67ac5a20c0"]),
+    (USDC, USDT, ["0xdcf7612fca2093a607e797238f47f804eca25728"]),
+    (USDC, USDG, ["0x2b604459687aa54bf45cc3cb84313609092ff86c", "0x817097ff6bfbf3e76097fc481e17be155cfd9bd4"]),
+]
+V3_SIZES_USD = _floats("V3_SIZES_USD", "2000,20000")
+V3_POOLS = {}  # filled at startup: index in V3_PAIRS -> list of live pools
 
 # Price pools used only to turn WBTC profit and gas into ETH / USD (read the same block).
 UNI_V3_WBTC_WETH_005 = "0x4585fe77225b41b697c938b018e2ac67ac5a20c0"  # token0 WBTC(8)  token1 WETH(18)
 UNI_V3_USDC_WETH_005 = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640"  # token0 USDC(6)  token1 WETH(18)
 
 # Gas used per go() before a real estimate is available (replaced by eth_estimateGas before sending).
-GAS_GUESS = {"weETH": 330_000, "WBTC/cbBTC": 300_000, "WBTC/WETH": 380_000}
+GAS_GUESS = {"weETH": 330_000, "WBTC/cbBTC": 300_000, "WBTC/WETH": 380_000, "wstETH": 330_000, "V3pairs": 260_000}
 
 HUGE = 1 << 254  # impossible minProfit: forces the contract to revert with its numbers
 
@@ -102,6 +136,10 @@ E_SHORT = sel("Shortfall(uint256,uint256)")
 E_NE2 = sel("NotEnough(uint256,uint256)")
 E_NE4 = sel("NotEnough(uint256,uint256,uint256,uint256)")
 E_NOTOWNER = sel("NotOwner()")
+S_V3_QUOTE = sel("quote(address,address,address,uint256)")
+S_V3_GO = sel("go(address,address,address,uint256,uint256)")
+S_GETPOOL = sel("getPool(address,address,uint24)")
+S_LIQ = sel("liquidity()")
 
 
 def w(n):
@@ -190,7 +228,7 @@ class Job:
         self.quote_data, self.decode, self.build_go = quote_data, decode, build_go
 
 
-def make_jobs(wbtc_eth_price):
+def make_jobs(wbtc_eth_price, usd=0.0):
     jobs = []
     c = CONTRACTS["weETH"]
     if c:
@@ -204,6 +242,18 @@ def make_jobs(wbtc_eth_price):
                 jobs.append(Job("weETH", f"{label} {eth:g} ETH", c,
                                 "0x" + S_QUOTE_FN + w(amt) + w(int(fluid_first)), dec,
                                 lambda minp, amt=amt, ff=fluid_first: "0x" + S_GO3 + w(amt) + w(int(ff)) + w(minp)))
+    c = CONTRACTS["wstETH"]
+    if c:
+        for eth in WSTETH_SIZES:
+            amt = int(eth * 1e18)
+            for ekubo_first, label in ((True, "buy Ekubo / sell UniV3 0.05%"), (False, "buy UniV3 0.05% / sell Ekubo")):
+                def dec(d, amt=amt):
+                    if d and d.startswith("0x" + E_QUOTE):
+                        b, back = words(d[10:])[:2]
+                        return {"loan": b, "back": back, "token": "ETH"}
+                jobs.append(Job("wstETH", f"{label} {eth:g} ETH", c,
+                                "0x" + S_QUOTE_FN + w(amt) + w(int(ekubo_first)), dec,
+                                lambda minp, amt=amt, ef=ekubo_first: "0x" + S_GO3 + w(amt) + w(int(ef)) + w(minp)))
     c = CONTRACTS["WBTC/cbBTC"]
     if c:
         for btc in CBBTC_SIZES:
@@ -229,7 +279,41 @@ def make_jobs(wbtc_eth_price):
             jobs.append(Job("WBTC/WETH", f"buy POOL_A / sell POOL_B {btc:g} WBTC + {weth_amt / 1e18:.3f} WETH", c,
                             "0x" + S_GO4 + w(wbtc_amt) + w(weth_amt) + w(HUGE) + w(0), dec,
                             lambda minp, a=wbtc_amt, b=weth_amt: "0x" + S_GO4 + w(a) + w(b) + w(minp[0]) + w(minp[1])))
+    c = CONTRACTS["V3pairs"]
+    if c and usd and wbtc_eth_price:
+        eth_per = {WETH: 1.0, USDC: 1 / usd, USDT: 1 / usd, USDG: 1 / usd, WBTC: wbtc_eth_price}
+        for i, (tok, other, _) in enumerate(V3_PAIRS):
+            pools = V3_POOLS.get(i, [])
+            for size_usd in V3_SIZES_USD:
+                amt = int(size_usd / usd / eth_per[tok] * 10 ** DEC[tok])
+                for a in pools:
+                    for b in pools:
+                        if a == b:
+                            continue
+
+                        def dec(d, tok=tok):
+                            if d and d.startswith("0x" + E_QUOTE):
+                                bo, back = words(d[10:])[:2]
+                                return {"loan": bo, "back": back, "token": "V3",
+                                        "unit": eth_per[tok] / 10 ** DEC[tok]}
+                        jobs.append(Job("V3pairs", f"{NAME[tok]}/{NAME[other]} buy {a} sell {b} ${size_usd:g}", c,
+                                        "0x" + S_V3_QUOTE + w(int(a, 16)) + w(int(b, 16)) + w(int(tok, 16)) + w(amt),
+                                        dec,
+                                        lambda minp, a=a, b=b, t=tok, amt=amt: "0x" + S_V3_GO + w(int(a, 16)) +
+                                        w(int(b, 16)) + w(int(t, 16)) + w(amt) + w(minp)))
     return jobs
+
+
+def find_v3_pools():
+    """Bot's pools + every Uniswap V3 fee tier for each pair; keep only pools with liquidity."""
+    for i, (tok, other, extra) in enumerate(V3_PAIRS):
+        calls = [("eth_call", [{"to": UNI_V3_FACTORY, "data": "0x" + S_GETPOOL + w(int(tok, 16)) + w(int(other, 16)) + w(f)},
+                               "latest"]) for f in (100, 500, 3000, 10000)]
+        found = ["0x" + r["result"][-40:] for r in batch(calls) if r.get("result") and int(r["result"], 16)]
+        cand = list(dict.fromkeys([p.lower() for p in extra + found]))
+        liq = batch([("eth_call", [{"to": p, "data": "0x" + S_LIQ}, "latest"]) for p in cand])
+        V3_POOLS[i] = [p for p, r in zip(cand, liq) if r.get("result") and int(r["result"], 16) > 0]
+        log(f"V3pairs {NAME[tok]}/{NAME[other]}: {len(V3_POOLS[i])} pools: {' '.join(V3_POOLS[i])}")
 
 
 # ---------------------------------------------------------------- main loop
@@ -242,7 +326,10 @@ def main():
         owners[pair] = "0x" + rpc("eth_call", [{"to": c, "data": "0x" + S_OWNER}, "latest"])[-40:]
         log(f"{pair}: contract {c}  owner {owners[pair]}")
     if not owners:
-        sys.exit("Set at least one of WEETH_CONTRACT, CBBTC_CONTRACT, WBTCWETH_CONTRACT.")
+        sys.exit("Set at least one of WEETH_CONTRACT, CBBTC_CONTRACT, WBTCWETH_CONTRACT, WSTETH_CONTRACT, "
+                 "V3PAIR_CONTRACT.")
+    if "V3pairs" in owners:
+        find_v3_pools()
 
     acct = None
     if AUTO_EXECUTE:
@@ -306,11 +393,12 @@ def main():
                     pending = None
 
             # simulate every job at this block (one batch)
-            jobs = make_jobs(btc_eth)
+            jobs = make_jobs(btc_eth, usd)
             resps = batch([("eth_call", [{"from": owners[j.pair], "to": j.contract, "data": j.quote_data}, tag])
                            for j in jobs])
 
             best = None
+            closest = None  # best result this block even if under the rule, so misses are visible
             for j, r in zip(jobs, resps):
                 d = revert_data(r)
                 q = j.decode(d)
@@ -318,12 +406,16 @@ def main():
                     if d and d.startswith("0x" + E_NOTOWNER):
                         log(f"{j.pair}: NotOwner — eth_call 'from' is not the owner")
                     continue  # pool reverted (e.g. not enough liquidity at this size)
-                gas_eth = GAS_GUESS[j.pair] * gas_price / 1e18
+                gas_eth = GAS_GUESS.get(j.pair, 300_000) * gas_price / 1e18
                 if q["token"] == "ETH":
                     gross = (q["back"] - q["loan"]) / 1e18
                     net_eth = gross - gas_eth
                     loan_eth = q["loan"] / 1e18
                     minp = None
+                elif q["token"] == "V3":
+                    gross = (q["back"] - q["loan"]) * q["unit"]
+                    net_eth = gross - gas_eth
+                    loan_eth = q["loan"] * q["unit"]
                 elif q["token"] == "WBTC":
                     gross = (q["back"] - q["loan"]) / 1e8 * btc_eth
                     net_eth = gross - gas_eth
@@ -341,6 +433,8 @@ def main():
                         net_eth = gross - gas_eth
                         loan_eth = q["loan_wbtc"] / 1e8 * btc_eth + q["loan_weth"] / 1e18
                 pct = 100 * net_eth / loan_eth if loan_eth else 0
+                if closest is None or pct > closest[1]:
+                    closest = (j, pct, net_eth)
                 if net_eth > 0 or os.environ.get("VERBOSE"):
                     log(f"#{bn} {j.pair:10} {j.label:45} gross {gross:+.6f} ETH  gas {gas_eth:.6f}  "
                         f"net {net_eth:+.6f} ETH (${net_eth * usd:+.2f}, {pct:+.3f}%)")
@@ -349,8 +443,10 @@ def main():
 
             if best is None:
                 if bn % 25 == 0:
+                    near = (f"closest: {closest[0].pair} {closest[0].label} net {closest[2]:+.6f} ETH "
+                            f"(${closest[2] * usd:+.2f}, {closest[1]:+.3f}%)") if closest else "no quotes answered"
                     log(f"#{bn} no trade >= {MIN_PROFIT_PCT}% (ETH ${usd:,.0f}, WBTC {btc_eth:.4f} ETH, "
-                        f"base fee {base_fee / 1e9:.3f} gwei, {len(jobs)} quotes)")
+                        f"base fee {base_fee / 1e9:.3f} gwei, {len(jobs)} quotes); {near}")
                 continue
 
             j, q, net_eth, loan_eth, gas_eth = best
@@ -374,6 +470,8 @@ def main():
                     return int(need_eth * 1e18)
                 if q["token"] == "WBTC":
                     return int(need_eth / btc_eth * 1e8)
+                if q["token"] == "V3":
+                    return int(need_eth / q["unit"])
                 # split the requirement over the two legs in proportion to what each one returned
                 s_wbtc_eth = (q["have_wbtc"] - q["loan_wbtc"]) / 1e8 * btc_eth
                 s_weth_eth = (q["have_weth"] - q["loan_weth"]) / 1e18
@@ -394,16 +492,22 @@ def main():
             if 100 * real_net / loan_eth < MIN_PROFIT_PCT:
                 log(f"with real gas {gas_limit} net is {real_net:+.6f} ETH, below {MIN_PROFIT_PCT}%; skipping")
                 continue
-            minp = min_profit(real_gas_eth)
+            rule_eth = loan_eth * MIN_PROFIT_PCT / 100
+            tip_eth = max(0.0, min(TIP_SHARE * real_net, real_net - rule_eth))
+            prio = PRIORITY_WEI + int(tip_eth * 1e18 / gas_limit)
+            log(f"tip {tip_eth:.6f} ETH (${tip_eth * usd:.2f}) = priority {prio / 1e9:.3f} gwei; "
+                f"we keep {real_net - tip_eth:+.6f} ETH (${(real_net - tip_eth) * usd:+.2f})")
+            # minProfit now also covers the tip, so the contract reverts if the trade can't pay it.
+            minp = min_profit(real_gas_eth + tip_eth)
             data = j.build_go(minp)
             nonce = int(rpc("eth_getTransactionCount", [sender, "pending"]), 16)
             tx = {"chainId": chain_id, "nonce": nonce, "to": j.contract, "data": data, "value": 0,
-                  "gas": gas_limit, "maxFeePerGas": base_fee * 2 + PRIORITY_WEI,
-                  "maxPriorityFeePerGas": PRIORITY_WEI, "type": 2}
+                  "gas": gas_limit, "maxFeePerGas": base_fee * 2 + prio,
+                  "maxPriorityFeePerGas": prio, "type": 2}
             signed = acct.sign_transaction(tx)
             raw = "0x" + bytes(signed.raw_transaction).hex()
             h = rpc("eth_sendRawTransaction", [raw], url=SEND_RPC_URL)
-            pending = (h, gas_price, usd, j.pair, bn)
+            pending = (h, base_fee + prio, usd, j.pair, bn)
             log(f"SENT {h}  go() on {j.contract}  minProfit {minp}")
         except KeyboardInterrupt:
             raise
