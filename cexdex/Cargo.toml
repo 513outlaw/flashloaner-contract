@@ -1,0 +1,17 @@
+# cexdex: Rust CEX-DEX paper bot (copy of rival 0x51C72848c68a965f66FA7a88855F9f7784502a7F) with the
+# fire/no-fire decision in C++ (cpp/trigger.cpp, called over FFI). PAPER ONLY: no orders, no transactions.
+[package]
+name = "cexdex"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ureq = { version = "2.9", features = ["json"] }
+serde_json = "1"
+tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
