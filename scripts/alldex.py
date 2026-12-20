@@ -58,8 +58,13 @@ CBBTC = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
 USDG = "0xe343167631d89b6ffc58b88d6b7fb0228795491d"
 WSTETH = "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
 WEETH = "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee"
+DAI = "0x6b175474e89094c44da98b954eedeac495271d0f"
+EURC = "0x1abaea1f7c830bd89acc67ec4af516284b1bc33c"
 PAIRS = [(WETH, USDC), (WETH, USDT), (WETH, WBTC), (USDT, WBTC), (USDC, USDT), (USDC, USDG),
-         (WETH, WSTETH), (WETH, WEETH), (WBTC, CBBTC), (USDC, CBBTC)]
+         (WETH, WSTETH), (WETH, WEETH), (WBTC, CBBTC), (USDC, CBBTC),
+         # Dec 20: peg pairs + the missing edges that close 3-pool loops (A->B->C->A) in arbrun
+         (USDC, WBTC), (WETH, CBBTC), (USDT, CBBTC), (DAI, USDC), (DAI, USDT), (WETH, DAI),
+         (EURC, USDC), (EURC, USDT)]
 
 SEL = {k: keccak(text=k)[:4].hex() for k in [
     "getPair(address,address)", "getPool(address,address,uint24)", "getLiquidity(bytes32)",
