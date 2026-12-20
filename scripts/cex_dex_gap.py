@@ -18,7 +18,8 @@ IMPORTANT: a flash loan cannot reach an exchange. To trade a gap you need your o
 on BOTH sides (quote token in your wallet + base coin on the exchange, or the other way round).
 
 Run (your own server, your own node; nothing secret is stored in the repo):
-  export RPC_URL=https://your-node            # needs eth_call with state override (geth/reth/erigon/QuickNode ok)
+  put your free Ethereum node URLs in ~/.eth_free_rpcs, one per line (it switches to the next on 429/503),
+  or export RPC_URL=https://your-node. The node must allow eth_call with state override.
   python3 scripts/cex_dex_gap.py
 
 Settings (env):
@@ -39,6 +40,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Free node list: ~/.eth_free_rpcs, one URL per line (keys stay on your server). RPC_URL, if set, goes first.
+RPC_FILE = os.path.expanduser(os.environ.get("RPC_FILE") or "~/.eth_free_rpcs")
+RPCS = [os.environ["RPC_URL"]] if os.environ.get("RPC_URL") else []
+if os.path.exists(RPC_FILE):
+    RPCS += [x.strip() for x in open(RPC_FILE) if x.strip() and not x.startswith("#") and x.strip() not in RPCS]
+if not RPCS:
+    sys.exit(f"No node set. Put your free Ethereum node URLs in {RPC_FILE}, one per line.")
+os.environ["RPC_URL"] = RPCS[0]
 import morpho_watcher as mw  # noqa: E402  (RPC_URL, batch, revert_data, log)
 import alldex as ad  # noqa: E402
 
@@ -126,15 +135,25 @@ def _get(url):
     return json.load(urllib.request.urlopen(req, timeout=8))
 
 
-def rpc(method, params, tries=4):
-    """JSON-RPC with retry/backoff, so one 503 or rate limit does not kill the round."""
+def next_node():
+    """Move to the next free node in the list (after a 429/503/timeout)."""
+    if len(RPCS) > 1:
+        RPCS.append(RPCS.pop(0))
+        mw.RPC_URL = RPCS[0]
+        log(f"  node busy, switched to the next one ({len(RPCS)} in the list)")
+
+
+def rpc(method, params, tries=None):
+    """JSON-RPC with retry/backoff and node rotation, so one 503 or rate limit does not kill the round."""
+    tries = tries or max(4, 2 * len(RPCS))
     for k in range(tries):
         try:
             return mw.rpc(method, params)
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
             if k == tries - 1:
                 raise
-            time.sleep(0.5 * 2 ** k)
+            next_node()
+            time.sleep(0.3 * 2 ** min(k, 3))
         except RuntimeError as e:  # JSON-RPC error object: return it so the caller can read revert data
             return {"error": e.args[0] if e.args else {}}
 
@@ -335,15 +354,31 @@ def load_venues():
     out = {}
     for i, (b, q, label, _) in enumerate(PAIRS):
         vs = venues.get(frozenset((b, q)))
-        if vs is None:
-            vs = ad.discover(mw.batch, b, q, log=lambda *_: None)
+        for k in range(max(3, len(RPCS))):
+            if vs is not None:
+                break
+            try:
+                vs = ad.discover(mw.batch, b, q, log=lambda *_: None)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+                log(f"  pool search for {label} failed ({e}); trying again")
+                next_node()
+                time.sleep(1)
+        vs = vs or []
         out[i] = vs
         log(f"{label}: {len(vs)} DEX pools")
     return out
 
 
 def decimals(tokens):
-    res = mw.batch([("eth_call", [{"to": t, "data": "0x" + ad.SEL["decimals()"]}, "latest"]) for t in tokens])
+    for k in range(max(3, len(RPCS))):
+        try:
+            res = mw.batch([("eth_call", [{"to": t, "data": "0x" + ad.SEL["decimals()"]}, "latest"]) for t in tokens])
+            break
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+            next_node()
+            time.sleep(1)
+    else:
+        sys.exit("No node answered. Check the URLs in " + RPC_FILE)
     return {t: int(r["result"], 16) for t, r in zip(tokens, res)}
 
 
