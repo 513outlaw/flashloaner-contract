@@ -46,3 +46,18 @@ positive once the exchange fee is below the edge, which takes a very high-volume
 
 Going live needs Jason's OK for each step: deploy InventoryExec, fund it, open/fund the exchange account and
 API key, and add order placement (not written yet).
+
+## Rust version with C++ trigger (`cexdex/`)
+- `cexdex/src/feeds.rs`: live best bid/ask over public websockets from Coinbase, Kraken, Gate, OKX, Bybit and
+  Binance.US (Binance.com too, but it blocks US servers).
+- `cexdex/src/main.rs`: on each new block, reads all of the rival's pools exactly in one batched eth_call
+  (QuoteProbe with a state override), then runs every exchange x market x size x direction through the trigger.
+  Each exchange has its own paper account, and every decision is logged to `cexdex_paper.csv`.
+- `cexdex/cpp/trigger.cpp`: the fire/no-fire decision in C++, called over FFI. It accounts for the exchange fee,
+  pool fee and slippage, gas and tip, and enforces min net 0.3%, a stale-price limit, inventory on both sides and
+  the $500 daily cap.
+- Build and run (paper only, free node):
+  `cd cexdex && cargo build --release && RPC_URL=https://ethereum-rpc.publicnode.com ./target/release/cexdex`
+- Tests: `cargo test --release`. Covers the trigger math and guards, plus decoding a real probe answer
+  (1 WETH -> 1,551.416809 USDC, pool 0xe0554a476a092703abdb3ef35c80e0d76d32939f).
+- Prices are top of book only: if a trade is bigger than the best level's size, the trigger says "book too thin".
