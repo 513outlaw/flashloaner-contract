@@ -57,6 +57,7 @@ def lens(datas, tag):
         else:
             log(f"  quotes {k}-{k + len(part)} failed: {str(r.get('error'))[:100]}")
             revs.extend([None] * len(part))
+        time.sleep(g.BATCH_PAUSE)
     return revs
 
 
@@ -202,24 +203,56 @@ def usd_from_pools(venues, dec, tag):
     return usd
 
 
+CACHE = os.path.expanduser(os.environ.get("POOL_CACHE") or "~/.pool_board_cache.json")
+CACHE_HOURS = float(os.environ.get("CACHE_HOURS") or 24)
+
+
+def load_cache(pairs):
+    """Pools found on an earlier run (less than CACHE_HOURS old), so the slow pool search runs once a day."""
+    import json
+    if not os.path.exists(CACHE) or time.time() - os.path.getmtime(CACHE) > CACHE_HOURS * 3600:
+        return {}
+    out = {}
+    for p in json.load(open(CACHE)):
+        k = tuple(p["pair"])
+        out.setdefault(k, []).append(ad.Venue(p["exchange"], p["dex"], p["pool"], k[0], k[1],
+                                              bytes.fromhex(p["config"][2:]), p["native"]))
+    out = {k: v for k, v in out.items() if k in pairs}
+    if out:
+        log(f"using pools saved in {CACHE} ({sum(len(v) for v in out.values())} pools)")
+    return out
+
+
+def save_cache(venues):
+    import json
+    rows = [{"pair": list(k), "exchange": v.name, "dex": v.dex, "pool": v.pool, "config": "0x" + v.config.hex(),
+             "native": v.native} for k, vs in venues.items() for v in vs]
+    with open(CACHE, "w") as f:
+        json.dump(rows, f)
+
+
 def main():
     g.check_nodes()
     pairs = [tuple(ad.lo(x) for x in p) for p in ad.PAIRS]
     only = [x.strip().upper() for x in (os.environ.get("PAIRS_ONLY") or "").split(",") if x.strip()]
     tokens = sorted({t for p in pairs for t in p})
     dec = g.decimals(tokens)
-    venues = {}
+    log("finding every pool (first run takes a few minutes on a free node, then it is saved)")
+    venues = load_cache(pairs)
     for a, b in pairs:
+        if (a, b) in venues:
+            continue
         vs = None
-        for _ in range(3):
+        for _ in range(4):
             try:
-                vs = ad.discover(mw.batch, a, b, log=lambda *_: None)
+                vs = ad.discover(g.slow_batch, a, b, log=lambda *_: None)
                 break
             except Exception as e:  # noqa: BLE001
-                log(f"pool search {SYM.get(a)}/{SYM.get(b)} failed ({str(e)[:60]}), retrying")
+                log(f"pool search {SYM.get(a)}/{SYM.get(b)} failed ({str(e)[:60]}), waiting and retrying")
                 g.next_node()
-                time.sleep(1)
+                time.sleep(10)
         venues[(a, b)] = vs or []
+        save_cache(venues)
     log("pools found: " + ", ".join(f"{SYM.get(a)}/{SYM.get(b)} {len(v)}" for (a, b), v in venues.items()))
     newp, newr = not os.path.exists("pool_board_pools.csv"), not os.path.exists("pool_board_routes.csv")
     with open("pool_board_pools.csv", "a", newline="") as fp, open("pool_board_routes.csv", "a", newline="") as fr:

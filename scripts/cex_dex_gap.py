@@ -228,6 +228,33 @@ def next_node():
         log(f"  node busy, switched to the next one ({len(RPCS)} in the list)")
 
 
+BATCH_CHUNK = int(os.environ.get("BATCH_CHUNK") or 10)
+BATCH_PAUSE = float(os.environ.get("BATCH_PAUSE") or 0.25)
+
+
+def slow_batch(calls):
+    """Like mw.batch, but small chunks, a pause between them, and wait-and-retry on 429/503 (free nodes)."""
+    out = []
+    for i in range(0, len(calls), BATCH_CHUNK):
+        part = calls[i:i + BATCH_CHUNK]
+        for k in range(6):
+            try:
+                out.extend(mw.batch(part, chunk=BATCH_CHUNK))
+                break
+            except urllib.error.HTTPError as e:
+                if e.code not in (429, 503, 502, 504) or k == 5:
+                    raise
+                next_node()
+                time.sleep(2 ** k)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+                if k == 5:
+                    raise
+                next_node()
+                time.sleep(2 ** k)
+        time.sleep(BATCH_PAUSE)
+    return out
+
+
 def rpc(method, params, tries=None):
     """JSON-RPC with retry/backoff and node rotation, so one 503 or rate limit does not kill the round."""
     tries = tries or max(4, 2 * len(RPCS))
@@ -492,7 +519,7 @@ def load_venues():
             if vs is not None:
                 break
             try:
-                vs = ad.discover(mw.batch, b, q, log=lambda *_: None)
+                vs = ad.discover(slow_batch, b, q, log=lambda *_: None)
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
                 log(f"  pool search for {label} failed ({e}); trying again")
                 next_node()
