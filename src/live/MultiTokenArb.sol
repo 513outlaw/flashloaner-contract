@@ -112,6 +112,14 @@ interface IMaverickV2Pool {
         returns (uint256 amountIn, uint256 amountOut);
 }
 
+/// Proprietary market-maker AMM (GoliathAMM and others on the PropAMM router standard). Push payment:
+/// send tokenIn to the AMM first, then call swap. Only live in blocks where its maker posted a price.
+interface IPropAMM {
+    function swap(address tokenIn, address tokenOut, uint256 amountIn, uint256 minAmountOut, address recipient, uint256 deadline)
+        external
+        returns (uint256 amountOut);
+}
+
 contract MultiTokenArb {
     /// WETH and the Uni V4 PoolManager differ per chain; set once at deploy from block.chainid.
     /// Morpho, Ekubo core and the Balancer V2 vault have the same address on Ethereum and Base.
@@ -135,6 +143,7 @@ contract MultiTokenArb {
     uint8 public constant DEX_CURVE = 5;
     uint8 public constant DEX_BALANCER_V2 = 6;
     uint8 public constant DEX_MAVERICK_V2 = 7;
+    uint8 public constant DEX_PROP_AMM = 8;
     address public constant BALANCER_V2_VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
 
     /// One token to flash-borrow. (Fields in alphabetical order so the script can read them from JSON.)
@@ -155,7 +164,7 @@ contract MultiTokenArb {
         ///           kind 1 = exchange(uint256,uint256,..) (crypto pools). i/j = coin indexes in the pool.
         ///   Balancer V2: the 32-byte poolId
         bytes32 config;
-        uint8 dex; // 0 Uni V3, 1 Uni V4, 2 Ekubo, 3 Uni V2/Sushi, 4 Fluid, 5 Curve, 6 Balancer V2, 7 Maverick V2
+        uint8 dex; // 0 Uni V3, 1 Uni V4, 2 Ekubo, 3 Uni V2/Sushi, 4 Fluid, 5 Curve, 6 Balancer V2, 7 Maverick V2, 8 PropAMM (pool = the AMM, e.g. GoliathAMM)
         uint256 minOut; // revert if this step gives less (0 = no limit; the final profit check still applies)
         bool native; // the pool holds native ETH instead of WETH (contract wraps/unwraps for you)
         address pool; // Uni V3 pool / V2 pair / Fluid pool address; Uni V4 hooks address; Ekubo: unused
@@ -320,6 +329,9 @@ contract MultiTokenArb {
             _balancerV2(s.config, ethIn ? address(0) : s.tokenIn, ethOut ? address(0) : s.tokenOut, amountIn);
         } else if (s.dex == DEX_MAVERICK_V2) {
             _maverickV2(s.pool, s.tokenIn, amountIn);
+        } else if (s.dex == DEX_PROP_AMM) {
+            _transfer(s.tokenIn, s.pool, amountIn);
+            IPropAMM(s.pool).swap(s.tokenIn, s.tokenOut, amountIn, 0, address(this), block.timestamp);
         } else {
             revert BadDex(s.dex);
         }
