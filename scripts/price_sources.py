@@ -41,7 +41,16 @@ def _dp_pool(pool_id):
         if DP_KEY and not _DP_NOKEY[0]:
             h["Authorization"] = DP_KEY
         try:
-            return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=10))
+            body = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=10).read()
+            try:
+                return json.loads(body)
+            except ValueError:
+                # Not JSON (e.g. a plain-text reply to the key): drop the key and use the free API.
+                if "Authorization" in h:
+                    _DP_NOKEY[0] = True
+                    DP_ERRORS["key gave non-JSON reply, used free API"] = DP_ERRORS.get("key gave non-JSON reply, used free API", 0) + 1
+                    continue
+                raise ValueError(f"DexPaprika non-JSON reply: {body[:60]!r}")
         except urllib.error.HTTPError as e:
             if e.code in (401, 403) and "Authorization" in h:
                 _DP_NOKEY[0] = True  # key refused on this host: retry without it
