@@ -201,6 +201,7 @@ def resolve_markets():
             log(f"  {ex}: market list failed ({str(e)[:80]}), skipped")
 STABLE_QUOTES = {ad.USDC, ad.USDT}
 log = mw.log
+GAS_PRICE = [0]  # wei, set each pass by pool_board.py
 
 
 # ------------------------------------------------------------------ exchange order books
