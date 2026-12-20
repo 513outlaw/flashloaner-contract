@@ -1,0 +1,9 @@
+# morphofast feed for liqshoot. Test runs use free Base nodes; run_liq.sh LIVE=1 swaps in your paid node.
+RPC_URL=https://base-rpc.publicnode.com
+WS_URL=wss://base-rpc.publicnode.com
+HOT_HF=1.05
+MIN_DEBT_USD=50
+REFRESH_S=30
+API_HF_MAX=1.20
+SKIP_TOKENS=wbCOIN,WXRWA1,LCAP
+CSV_PATH=/root/morphoshoot/feed.csv

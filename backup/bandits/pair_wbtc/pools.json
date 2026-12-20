@@ -1,0 +1,65 @@
+[
+ {
+  "a": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+  "b": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  "name": "Uni V3 0.05% 0x4585fe77",
+  "dex": 0,
+  "pool": "0x4585fe77225b41b697c938b018e2ac67ac5a20c0",
+  "config": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "native": false
+ },
+ {
+  "a": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+  "b": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  "name": "Uni V3 0.3% 0xcbcdf962",
+  "dex": 0,
+  "pool": "0xcbcdf9626bc03e24f779434178a73a0b4bad62ed",
+  "config": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "native": false
+ },
+ {
+  "a": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+  "b": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  "name": "Uni V3 0.01% 0xe6ff8b9a",
+  "dex": 0,
+  "pool": "0xe6ff8b9a37b0fab776134636d9981aa778c4e718",
+  "config": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "native": false
+ },
+ {
+  "a": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+  "b": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  "name": "Uni V3 1% 0x6ab3bba2",
+  "dex": 0,
+  "pool": "0x6ab3bba2f41e7eaa262fa5a1a9b3932fa161526f",
+  "config": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "native": false
+ },
+ {
+  "a": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+  "b": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  "name": "Sushi V2 0xceff5175",
+  "dex": 3,
+  "pool": "0xceff51756c56ceffca006cd410b03ffc46dd3a58",
+  "config": "0x0000000000000000000000000000000000000000000000000000000000000bb8",
+  "native": false
+ },
+ {
+  "a": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+  "b": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  "name": "Pancake V2 0x4ab6702b",
+  "dex": 3,
+  "pool": "0x4ab6702b3ed3877e9b1f203f90cbef13d663b0e8",
+  "config": "0x00000000000000000000000000000000000000000000000000000000000009c4",
+  "native": false
+ },
+ {
+  "a": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+  "b": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  "name": "Aerodrome Slipstream 0x4650ff4f",
+  "dex": 0,
+  "pool": "0x4650ff4fe74407859219c8eb9ce5cffc91c7988d",
+  "config": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "native": false
+ }
+]

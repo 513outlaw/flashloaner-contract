@@ -1,0 +1,22 @@
+[package]
+name = "morphofast"
+version = "0.1.0"
+edition = "2021"
+
+# One job: the FAST Morpho Blue liquidation trigger for Base, WATCH ONLY.
+# Listens to Chainlink price updates on the standard `logs` feed, re-prices every
+# near-liquidation loan locally, and prints WOULD FIRE the moment one drops under 1.00.
+# Also logs every competitor liquidation of a loan it was watching. Sends nothing.
+
+[dependencies]
+ureq = { version = "=2.12.1", features = ["json"] }
+serde_json = "=1.0.154"
+tungstenite = { version = "=0.21.0", features = ["rustls-tls-webpki-roots"] }
+primitive-types = "=0.12.2"
+sha3 = "=0.10.9"
+hex = "=0.4.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
