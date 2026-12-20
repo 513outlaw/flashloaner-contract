@@ -29,12 +29,36 @@ SWAPPER = "0x000000000000000000000000000000000000dEaD"
 
 
 # ------------------------------------------------------------------ DexPaprika: one pool at a time
+DP_ERRORS = {}
+_DP_NOKEY = [False]  # set when DexPaprika refuses the key: then the free (keyless) API is used
+
+
 def _dp_pool(pool_id):
-    h = {"User-Agent": "cex-dex-gap", "Accept": "application/json"}
-    if DP_KEY:
-        h["Authorization"] = DP_KEY
-    req = urllib.request.Request(f"https://api.dexpaprika.com/networks/ethereum/pools/{pool_id}", headers=h)
-    return json.load(urllib.request.urlopen(req, timeout=8))
+    """One pool from DexPaprika. Sends the key if it has one; if the key is refused, uses the free API."""
+    url = f"https://api.dexpaprika.com/networks/ethereum/pools/{pool_id.lower()}"
+    for k in range(4):
+        h = {"User-Agent": "cex-dex-gap", "Accept": "application/json"}
+        if DP_KEY and not _DP_NOKEY[0]:
+            h["Authorization"] = DP_KEY
+        try:
+            return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=10))
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and "Authorization" in h:
+                _DP_NOKEY[0] = True  # key refused on this host: retry without it
+                DP_ERRORS["key refused, used free API"] = DP_ERRORS.get("key refused, used free API", 0) + 1
+                continue
+            if e.code == 429 and k < 3:
+                time.sleep(1.5 * (k + 1))
+                continue
+            raise
+
+
+WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+
+
+def _eth(t):
+    t = (t or "").lower()
+    return WETH if t in ("0x0000000000000000000000000000000000000000", "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") else t
 
 
 def dp_pool_id(venue):
@@ -60,17 +84,22 @@ def dexpaprika_prices(venues_by_pair):
         try:
             d = _dp_pool(pid)
             px = float(d["last_price"])
-            if d.get("base_token_id", "").lower() == q and d.get("quote_token_id", "").lower() == b:
+            bt, qt = _eth(d.get("base_token_id", "")), _eth(d.get("quote_token_id", ""))
+            if (bt, qt) == (q, b):
                 px = 1 / px
-            elif d.get("base_token_id", "").lower() != b:
+            elif (bt, qt) != (b, q):
+                DP_ERRORS["pool has other tokens"] = DP_ERRORS.get("pool has other tokens", 0) + 1
                 return j, None
             t = d.get("price_time")
             age = (datetime.now(timezone.utc) - datetime.fromisoformat(t.replace("Z", "+00:00"))).total_seconds() if t else None
             return j, (px, age)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            why = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+            DP_ERRORS[why] = DP_ERRORS.get(why, 0) + 1
             return j, None
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    DP_ERRORS.clear()
+    with ThreadPoolExecutor(max_workers=4) as ex:
         return {j: r for j, r in ex.map(one, jobs) if r}
 
 

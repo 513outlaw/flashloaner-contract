@@ -275,6 +275,8 @@ def main():
                 log(f"block {bn:,}  gas {g.GAS_PRICE[0] / 1e9:.3f} gwei  ETH ${usd.get(ad.WETH) or 0:,.2f} "
                     f"(best Ethereum ETH/USDC pool quote)")
                 dp = ps.dexpaprika_prices(venues)
+                log(f"DexPaprika: price for {len(dp)} pools"
+                    + (f" (misses: {', '.join(f'{k} x{v}' for k, v in ps.DP_ERRORS.items())})" if ps.DP_ERRORS else ""))
                 for (a, b), vs in venues.items():
                     if only and f"{SYM.get(a)}/{SYM.get(b)}".upper() not in only:
                         continue
