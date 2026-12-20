@@ -1,0 +1,121 @@
+"""Jason's own price APIs for the gap scanner: DexPaprika (price of each single pool) and the
+Uniswap Trading API (Uniswap's own best-route quote). Keys are read from files/env on the server only.
+
+  DexPaprika key:  DEXPAPRIKA_KEY env, or /root/.dexpaprika_key, or ~/.dexpaprika_key
+  Uniswap key:     UNISWAP_API_KEY env, or /root/.uniswap_api_key, or ~/.uniswap_api_key
+"""
+import json, os, re, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+
+def _key(env, names):
+    if os.environ.get(env):
+        return os.environ[env].strip()
+    for n in names:
+        p = os.path.expanduser(n)
+        if os.path.exists(p):
+            try:
+                return open(p).read().strip()
+            except OSError:
+                pass
+    return None
+
+
+DP_KEY = _key("DEXPAPRIKA_KEY", ["/root/.dexpaprika_key", "~/.dexpaprika_key"])
+UNI_KEY = _key("UNISWAP_API_KEY", ["/root/.uniswap_api_key", "~/.uniswap_api_key"])
+UNI_URL = "https://trade-api.gateway.uniswap.org/v1/quote"
+SWAPPER = "0x000000000000000000000000000000000000dEaD"
+
+
+# ------------------------------------------------------------------ DexPaprika: one pool at a time
+def _dp_pool(pool_id):
+    h = {"User-Agent": "cex-dex-gap", "Accept": "application/json"}
+    if DP_KEY:
+        h["Authorization"] = DP_KEY
+    req = urllib.request.Request(f"https://api.dexpaprika.com/networks/ethereum/pools/{pool_id}", headers=h)
+    return json.load(urllib.request.urlopen(req, timeout=8))
+
+
+def dp_pool_id(venue):
+    """DexPaprika id of a venue: the pool address, or the V4 pool id. None if it has neither."""
+    if venue.pool and int(venue.pool, 16):
+        return venue.pool
+    m = re.search(r"id (0x[0-9a-fA-F]{64})", venue.name)
+    return m.group(1).lower() if m else None
+
+
+def dexpaprika_prices(venues_by_pair):
+    """{(pool_id, base, quote): (price of base in quote, seconds since that pool's last trade)} from DexPaprika.
+    venues_by_pair = {(base, quote): [Venue]}."""
+    jobs = []
+    for (b, q), vs in venues_by_pair.items():
+        for v in vs:
+            pid = dp_pool_id(v)
+            if pid:
+                jobs.append((pid, b, q))
+
+    def one(j):
+        pid, b, q = j
+        try:
+            d = _dp_pool(pid)
+            px = float(d["last_price"])
+            if d.get("base_token_id", "").lower() == q and d.get("quote_token_id", "").lower() == b:
+                px = 1 / px
+            elif d.get("base_token_id", "").lower() != b:
+                return j, None
+            t = d.get("price_time")
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(t.replace("Z", "+00:00"))).total_seconds() if t else None
+            return j, (px, age)
+        except Exception:  # noqa: BLE001
+            return j, None
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return {j: r for j, r in ex.map(one, jobs) if r}
+
+
+# ------------------------------------------------------------------ Uniswap Trading API
+class ApiVenue:
+    """Stand-in for a pool: Uniswap's own best route (may split across several Uniswap pools)."""
+    name = "Uniswap Trading API best route"
+    dex = -1
+    pool = ""
+    config = b""
+
+    def where(self):
+        return self.name
+
+
+UNI_VENUE = ApiVenue()
+
+
+def uniswap_quote(t_in, t_out, amount_raw):
+    """(amount_out_raw, gas_usd or None) from the Uniswap Trading API, or (None, reason)."""
+    if not UNI_KEY:
+        return None, "no UNISWAP_API_KEY"
+    body = {"type": "EXACT_INPUT", "amount": str(int(amount_raw)), "tokenInChainId": 1, "tokenOutChainId": 1,
+            "tokenIn": t_in, "tokenOut": t_out, "swapper": SWAPPER, "routingPreference": "BEST_PRICE",
+            "protocols": ["V2", "V3", "V4"]}
+    req = urllib.request.Request(UNI_URL, json.dumps(body).encode(),
+                                 {"Content-Type": "application/json", "Accept": "application/json", "x-api-key": UNI_KEY})
+    for k in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                q = json.load(r).get("quote", {})
+            out = (q.get("output") or {}).get("amount") or q.get("amountOut")
+            gas = q.get("gasFeeUSD")
+            return (int(out) if out is not None else None), (float(gas) if gas is not None else None)
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and k < 2:
+                time.sleep(1 + k)
+                continue
+            return None, f"HTTP {e.code}"
+        except Exception as e:  # noqa: BLE001
+            return None, str(e)[:60]
+    return None, "rate limited"
+
+
+def uniswap_many(jobs):
+    """jobs = [(t_in, t_out, amount_raw)] -> list of (amount_out_raw or None, gas_usd or reason)."""
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        return list(ex.map(lambda j: uniswap_quote(*j), jobs))

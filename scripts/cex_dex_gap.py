@@ -48,12 +48,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 RPC_FILE = os.path.expanduser(os.environ.get("RPC_FILE") or "~/.eth_free_rpcs")
 RPCS = [os.environ["RPC_URL"]] if os.environ.get("RPC_URL") else []
 if os.path.exists(RPC_FILE):
-    RPCS += [x.strip() for x in open(RPC_FILE) if x.strip() and not x.startswith("#") and x.strip() not in RPCS]
-if not RPCS:
-    sys.exit(f"No node set. Put your free Ethereum node URLs in {RPC_FILE}, one per line.")
+    for x in open(RPC_FILE):
+        x = x.strip()
+        if not x or x.startswith("#") or x in RPCS:
+            continue
+        if x.startswith(("http://", "https://")):
+            RPCS.append(x)
+        else:
+            print(f"skipped a line in {RPC_FILE} that is not a node link (starts {x[:4]}...). "
+                  "An Etherscan API key is not a node.", flush=True)
+PUBLIC_NODE = "https://ethereum-rpc.publicnode.com"
+if PUBLIC_NODE not in RPCS:
+    RPCS.append(PUBLIC_NODE)  # free public Ethereum node, used last (or alone if the list is empty)
 os.environ["RPC_URL"] = RPCS[0]
 import morpho_watcher as mw  # noqa: E402  (RPC_URL, batch, revert_data, log)
 import alldex as ad  # noqa: E402
+import price_sources as ps  # noqa: E402  (DexPaprika per pool + Uniswap Trading API)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE = "0x00000000000000000000000000000000c0ffee01"  # MultiTokenArb code is placed here for the eth_call only
@@ -492,6 +502,26 @@ def load_venues():
     return out
 
 
+def check_nodes():
+    """Keep only nodes that answer and are Ethereum mainnet (chain id 1)."""
+    good = []
+    for u in list(RPCS):
+        try:
+            cid = int(mw.rpc("eth_chainId", [], url=u), 16)
+        except Exception as e:  # noqa: BLE001
+            log(f"node {u[:30]}... does not answer ({str(e)[:50]}), skipped")
+            continue
+        if cid != 1:
+            log(f"node {u[:30]}... is chain {cid}, not Ethereum, skipped (Base is 8453)")
+            continue
+        good.append(u)
+    if not good:
+        sys.exit("No Ethereum node answered.")
+    RPCS[:] = good
+    mw.RPC_URL = RPCS[0]
+    log(f"using {len(RPCS)} Ethereum node(s)")
+
+
 def decimals(tokens):
     for k in range(max(3, len(RPCS))):
         try:
@@ -532,6 +562,9 @@ def scan(venues, dec, writer):
         return
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     log(f"block {bn:,}  gas {gas_price / 1e9:.3f} gwei  ETH ${usd[ad.WETH]:,.2f}  BTC ${usd[ad.WBTC] or 0:,.2f} (exchange mids)")
+    dp = ps.dexpaprika_prices({(b, q): venues[i] for i, (b, q, *_) in enumerate(PAIRS)})
+    log(f"DexPaprika: price for {len(dp)} pools{'' if ps.DP_KEY else ' (no key found, used the free tier)'}; "
+        f"Uniswap Trading API: {'on' if ps.UNI_KEY else 'off (no UNISWAP_API_KEY)'}")
 
     for i, (base, quote, label, _) in enumerate(PAIRS):
         vs = venues[i]
@@ -555,12 +588,31 @@ def scan(venues, dec, writer):
                     reqs.append((v, base, quote, int(base_amt * 10 ** db)))
                     meta.append(("B", s, ex, v, q_amt, base_amt))
         outs = dex_out([(v, a, b, amt) for v, a, b, amt in reqs], tag)
+        # Uniswap Trading API: its own best route, for direction A at each size and direction B for the
+        # 3 exchanges that give the most coin at each size.
+        if ps.UNI_KEY:
+            api_jobs, api_meta = [], []
+            for s in SIZES_USD:
+                q_amt = s / usd[quote]
+                api_jobs.append((quote, base, int(q_amt * 10 ** dq)))
+                api_meta.append(("A", s, None, ps.UNI_VENUE, q_amt, None))
+                bs = sorted({(m[2], m[5]) for m in meta if m[0] == "B" and m[1] == s}, key=lambda x: -x[1])[:3]
+                for ex, base_amt in bs:
+                    api_jobs.append((base, quote, int(base_amt * 10 ** db)))
+                    api_meta.append(("B", s, ex, ps.UNI_VENUE, q_amt, base_amt))
+            api_res = ps.uniswap_many(api_jobs)
+            meta += api_meta
+            outs += [r[0] for r in api_res]
+            api_gas = [r[1] if isinstance(r[1], float) else None for r in api_res]
+        else:
+            api_gas = []
+        gas_override = [None] * (len(outs) - len(api_gas)) + api_gas
 
         rows = []
-        for (d, s, ex_b, v, q_amt, base_amt), out in zip(meta, outs):
+        for (d, s, ex_b, v, q_amt, base_amt), out, g_api in zip(meta, outs, gas_override):
             if out is None:
                 continue
-            gas_usd = (21_000 + GAS_UNITS.get(v.dex, 150_000)) * gas_price / 1e18 * usd[ad.WETH]
+            gas_usd = g_api if g_api is not None else (21_000 + GAS_UNITS.get(v.dex, 150_000)) * gas_price / 1e18 * usd[ad.WETH]
             if d == "A":
                 base_got = out / 10 ** db
                 for ex, (sym, bids, asks, ts) in exs:
@@ -583,6 +635,9 @@ def scan(venues, dec, writer):
             r["net"] = (r["end_q"] - r["start_q"]) * usd[quote] - r["gas"]
             r["pct"] = 100 * r["net"] / r["size"]
             r["age"] = time.time() - r["ts"]
+            r["src"] = "Uniswap Trading API quote" if r["v"] is ps.UNI_VENUE else f"on-chain quote, block {bn:,}"
+            pid = ps.dp_pool_id(r["v"]) if r["v"] is not ps.UNI_VENUE else None
+            r["dp"] = dp.get((pid, base, quote)) if pid else None
 
         ccy = "$" if quote in STABLE_QUOTES else ""
         unit = "" if quote in STABLE_QUOTES else (" BTC" if quote in (ad.WBTC, ad.CBBTC) else "")
@@ -600,19 +655,26 @@ def scan(venues, dec, writer):
                     route = f"BUY on {dex_txt}  ->  SELL on {cex_txt}"
                 else:
                     route = f"BUY on {cex_txt}  ->  SELL on {dex_txt}"
+                dp_txt = ""
+                if r["dp"]:
+                    px, age = r["dp"]
+                    dp_txt = f"  | DexPaprika price of this pool {ccy}{px:,.6g}{unit}" + (f" (last trade {age:.0f}s ago)" if age is not None else "")
                 log(f"{go}net ${r['net']:+,.2f} ({r['pct']:+.3f}%)  {route}  "
-                    f"[{ex_name(r['ex'])} fee ${r['cex_fee']:.2f}, gas ${r['gas']:.2f}, DEX fee+slippage inside quote]{stale}")
+                    f"[DEX price from {r['src']}; exchange price from {ex_name(r['ex'])} order book; "
+                    f"{ex_name(r['ex'])} fee ${r['cex_fee']:.2f}, gas ${r['gas']:.2f}, DEX fee+slippage inside quote]{dp_txt}{stale}")
             for r in rs:
                 writer.writerow([stamp, bn, label, s, r["dir"], ex_name(r["ex"]), r["sym"], r["v"].name, r["v"].pool,
                                  "0x" + r["v"].config.hex(), f"{r['dex_px']:.10g}", f"{r['cex_px']:.10g}",
                                  f"{r['cex_fee']:.4f}", f"{r['gas']:.4f}", f"{r['net']:.4f}", f"{r['pct']:.5f}",
-                                 f"{r['age']:.2f}"])
+                                 f"{r['age']:.2f}", r["src"], f"{r['dp'][0]:.10g}" if r["dp"] else "",
+                                 f"{r['dp'][1]:.0f}" if r["dp"] and r["dp"][1] is not None else ""])
     log(f"round took {time.time() - t0:.1f}s")
 
 
 def main():
     resolve_markets()
     tokens = sorted({t for b, q, *_ in PAIRS for t in (b, q)})
+    check_nodes()
     dec = decimals(tokens)
     venues = load_venues()
     new = not os.path.exists("cex_dex_gaps.csv")
@@ -621,7 +683,8 @@ def main():
         if new:
             w.writerow(["time", "block", "pair", "size_usd", "direction(A=buy DEX sell CEX, B=buy CEX sell DEX)",
                         "exchange", "symbol", "dex", "pool", "pool_config_or_id", "dex_price", "cex_price",
-                        "cex_fee_usd", "gas_usd", "net_usd", "net_pct", "book_age_s"])
+                        "cex_fee_usd", "gas_usd", "net_usd", "net_pct", "book_age_s", "dex_price_source",
+                        "dexpaprika_pool_price", "dexpaprika_last_trade_age_s"])
         while True:
             try:
                 scan(venues, dec, w)
