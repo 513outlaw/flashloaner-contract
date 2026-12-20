@@ -762,7 +762,8 @@ fn find_multi(rpc: &Rpc, s: &Sels) -> Result<Multi, String> {
             None => log(&format!("Multi: {t} has no decimals(), dropped")),
         }
     }
-    pairs.retain(|p| p.venues.len() >= 2 && tokens.contains_key(&p.a) && tokens.contains_key(&p.b));
+    // one pool is enough for a 3-pool loop leg; round trips skip pairs with fewer than 2 pools
+    pairs.retain(|p| !p.venues.is_empty() && tokens.contains_key(&p.a) && tokens.contains_key(&p.b));
     for p in &pairs {
         log(&format!("Multi {}/{}: {} pools: {}", tokens[&p.a].0, tokens[&p.b].0, p.venues.len(), p.venues.iter().map(|v| v.name.clone()).collect::<Vec<_>>().join(", ")));
     }
@@ -992,6 +993,9 @@ fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs
     for ((pi, loan, amt), mut ranked) in groups {
         ranked.sort_by(|a, b| b.0.cmp(&a.0));
         let pr = &m.pairs[pi];
+        if pr.venues.len() < 2 {
+            continue; // round trip needs two pools; single-pool pairs are for loops only
+        }
         let Some(probe) = probes.iter().find(|p| p.pi == pi && p.loan == loan && p.amt == amt) else { continue };
         let other = probe.other.clone();
         let (ls, os) = (&m.tokens[&loan].0, &m.tokens[&other].0);
@@ -1687,7 +1691,9 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
     };
     let (moved, moved_routes) = moved_pairs(sh, &tag, &routes)?;
     let only = if env::var("FULL_SCAN").is_ok_and(|v| v == "1") { None } else { Some(moved) };
-    if only.as_ref().is_some_and(|o| o.is_empty()) && moved_routes.is_empty() && sh.cfg.contracts.iter().all(|c| c.0 == "Multi") {
+    // peg pairs are quoted every block (a base-fee drop or a new reference rate can open one with no swap)
+    let has_peg = sh.multi.as_ref().is_some_and(|m| m.pairs.iter().any(|p| peg_pairs().iter().any(|(a, b)| (p.a == *a && p.b == *b) || (p.a == *b && p.b == *a))));
+    if !has_peg && only.as_ref().is_some_and(|o| o.is_empty()) && moved_routes.is_empty() && sh.cfg.contracts.iter().all(|c| c.0 == "Multi") {
         return Ok(());
     }
     if cfg.verbose {
