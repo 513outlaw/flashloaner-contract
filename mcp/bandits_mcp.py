@@ -10,7 +10,7 @@ Lets any Claude Code session on bandits check the bots without SSH gymnastics:
 
 Safety: read-only. No keys are read or printed, nothing is signed or sent, nothing is stopped or started.
 Log lines that look like they carry a secret (PRIVATE_KEY=, mnemonic, api key=) are blanked.
-Balances use FREE public RPCs by default (paid Chainstack stays for live bots), override with
+Only *.log files can be read; URLs in output are cut to the hostname. Balances use FREE public RPCs by default (paid Chainstack stays for live bots), override with
 BANDITS_MCP_ETH_RPC / BANDITS_MCP_BASE_RPC.
 
 Install on bandits (stdio, user scope):
@@ -56,8 +56,21 @@ def _inside_root(path: str) -> str:
     return real
 
 
+URL_RE = re.compile(r"(https?|wss?)://([^/\s@]+@)?([^/\s:?#]+)[^\s'\"]*")
+KEYFLAG_RE = re.compile(r"(--?(private[-_]?key|key|pk|secret|token)[= ]+)\S+", re.I)
+
+
+def _host(url: str) -> str:
+    """Hostname only, so an API key in a URL path, query or user info is never shown."""
+    m = URL_RE.match(url)
+    return m.group(3) if m else "(custom RPC)"
+
+
 def _clean(line: str) -> str:
-    return "[line hidden: looks like it holds a secret]" if SECRET_RE.search(line) else line
+    if SECRET_RE.search(line):
+        return "[line hidden: looks like it holds a secret]"
+    line = KEYFLAG_RE.sub(lambda m: m.group(1) + "[hidden]", line)
+    return URL_RE.sub(lambda m: f"{m.group(1)}://{m.group(3)}/[hidden]", line)
 
 
 # ------------------------------------------------------------------ status
@@ -136,6 +149,9 @@ async def bandits_tail_log(params: TailInput) -> str:
         path = _inside_root(params.path)
     except ValueError as e:
         return f"Error: {e}"
+    name = os.path.basename(path)
+    if not name.endswith(".log") or name.startswith("."):
+        return "Error: only *.log files can be read (key and config files are refused). Call bandits_list_logs."
     if not os.path.isfile(path):
         return f"Error: {path} not found. Call bandits_list_logs to see existing logs."
     size = os.path.getsize(path)
@@ -176,7 +192,7 @@ async def bandits_wallet_balance(params: BalanceInput) -> str:
     """
     async with httpx.AsyncClient(timeout=15) as c:
         block = int(await _rpc(c, params.chain, "eth_blockNumber", []), 16)
-        out = {"chain": params.chain, "address": params.address, "block": block, "source": RPC[params.chain]}
+        out = {"chain": params.chain, "address": params.address, "block": block, "source": _host(RPC[params.chain])}
         out["ETH"] = int(await _rpc(c, params.chain, "eth_getBalance", [params.address, hex(block)]), 16) / 1e18
         for sym, (tok, dec) in TOKENS[params.chain].items():
             data = "0x70a08231" + params.address[2:].lower().rjust(64, "0")
