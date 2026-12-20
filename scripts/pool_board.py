@@ -89,7 +89,7 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
     na, nb = SYM.get(a, a[:8]), SYM.get(b, b[:8])
     da, db = dec[a], dec[b]
     pa, pb = int(PROBE.get(a, 1) * 10 ** da), int(PROBE.get(b, 1) * 10 ** db)
-    log(f"=== {na}/{nb}: {len(vs)} pools (block {bn:,})")
+    log(f"=== {na}/{nb}: {len(vs)} pools (block {bn:,}) quoting...")
     # 1. each pool's own price: sell probe of a -> b ("you get"), and buy: spend b -> a ("you pay")
     sell = legs([(v, a, b, pa) for v in vs], tag)
     buy = legs([(v, b, a, pb) for v in vs], tag)
@@ -243,6 +243,7 @@ def main():
         if (a, b) in venues:
             continue
         vs = None
+        log(f"searching every exchange for {SYM.get(a)}/{SYM.get(b)} pools...")
         for _ in range(4):
             try:
                 vs = ad.discover(g.slow_batch, a, b, log=lambda *_: None)
@@ -252,6 +253,7 @@ def main():
                 g.next_node()
                 time.sleep(10)
         venues[(a, b)] = vs or []
+        log(f"  {SYM.get(a)}/{SYM.get(b)}: {len(venues[(a, b)])} pools")
         save_cache(venues)
     log("pools found: " + ", ".join(f"{SYM.get(a)}/{SYM.get(b)} {len(v)}" for (a, b), v in venues.items()))
     newp, newr = not os.path.exists("pool_board_pools.csv"), not os.path.exists("pool_board_routes.csv")

@@ -62,6 +62,8 @@ if PUBLIC_NODE not in RPCS:
     RPCS.append(PUBLIC_NODE)  # free public Ethereum node, used last (or alone if the list is empty)
 os.environ["RPC_URL"] = RPCS[0]
 import morpho_watcher as mw  # noqa: E402  (RPC_URL, batch, revert_data, log)
+import socket  # noqa: E402
+socket.setdefaulttimeout(float(os.environ.get("HTTP_TIMEOUT") or 20))  # no request can hang forever
 import alldex as ad  # noqa: E402
 import price_sources as ps  # noqa: E402  (DexPaprika per pool + Uniswap Trading API)
 
@@ -74,7 +76,7 @@ with open(os.path.join(HERE, "MultiTokenArb.runtime.hex")) as f:
 with open(os.path.join(HERE, "QuoteLens.runtime.hex")) as f:
     LENS_CODE = "0x" + f.read().strip()
 OVERRIDE = {FAKE: {"code": RUNTIME}, LENS: {"code": LENS_CODE}}
-QUOTES_PER_CALL = int(os.environ.get("QUOTES_PER_CALL") or 25)
+QUOTES_PER_CALL = int(os.environ.get("QUOTES_PER_CALL") or 10)
 S_RUN = ad.keccak(text="run(address,bytes[])")[:4]
 
 SIZES_USD = [float(x) for x in (os.environ.get("SIZES_USD") or "1000,10000,50000").split(",") if x.strip()]
@@ -237,20 +239,20 @@ def slow_batch(calls):
     out = []
     for i in range(0, len(calls), BATCH_CHUNK):
         part = calls[i:i + BATCH_CHUNK]
-        for k in range(6):
+        for k in range(4):
             try:
                 out.extend(mw.batch(part, chunk=BATCH_CHUNK))
                 break
             except urllib.error.HTTPError as e:
-                if e.code not in (429, 503, 502, 504) or k == 5:
+                if e.code not in (429, 503, 502, 504) or k == 3:
                     raise
                 next_node()
-                time.sleep(2 ** k)
+                time.sleep(min(8, 2 ** (k + 1)))
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
-                if k == 5:
+                if k == 3:
                     raise
                 next_node()
-                time.sleep(2 ** k)
+                time.sleep(min(8, 2 ** (k + 1)))
         time.sleep(BATCH_PAUSE)
     return out
 
