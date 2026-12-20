@@ -687,7 +687,7 @@ def scan(venues, dec, writer):
                     route = f"BUY on {cex_txt}  ->  SELL on {dex_txt}"
                 dp_txt = ""
                 if r["dp"]:
-                    px, age = r["dp"]
+                    px, age, _ = r["dp"]
                     dp_txt = f"  | DexPaprika price of this pool {ccy}{px:,.6g}{unit}" + (f" (last trade {age:.0f}s ago)" if age is not None else "")
                 log(f"{go}net ${r['net']:+,.2f} ({r['pct']:+.3f}%)  {route}  "
                     f"[DEX price from {r['src']}; exchange price from {ex_name(r['ex'])} order book; "

@@ -69,38 +69,84 @@ def dp_pool_id(venue):
     return m.group(1).lower() if m else None
 
 
+DP_TTL = float(os.environ.get("DEXPAPRIKA_TTL") or 3600)          # seconds a pool's DexPaprika price is reused
+DP_PER_PASS = int(os.environ.get("DEXPAPRIKA_PER_PASS") or 40)     # most new DexPaprika calls in one pass
+DP_DAILY = int(os.environ.get("DEXPAPRIKA_DAILY") or 3000)         # 100K credits / 30 days with a free key
+DP_CACHE = os.path.expanduser(os.environ.get("DEXPAPRIKA_CACHE") or "~/.dexpaprika_cache.json")
+DP_STATS = {"fetched": 0, "cached": 0, "waiting": 0, "today": 0}
+
+
+def _load_dp():
+    try:
+        return json.load(open(DP_CACHE))
+    except Exception:  # noqa: BLE001
+        return {"pools": {}, "day": "", "used": 0}
+
+
+def _save_dp(c):
+    try:
+        with open(DP_CACHE, "w") as f:
+            json.dump(c, f)
+    except OSError:
+        pass
+
+
 def dexpaprika_prices(venues_by_pair):
-    """{(pool_id, base, quote): (price of base in quote, seconds since that pool's last trade)} from DexPaprika.
-    venues_by_pair = {(base, quote): [Venue]}."""
+    """{(pool_id, base, quote): (price of base in quote, seconds since that pool's last trade, seconds since we asked)}.
+    Paced to DexPaprika's limits (free key: 30 requests/min, 100K credits/30 days): one call every ~2.1 s
+    (4.1 s with no key), each pool reused for DEXPAPRIKA_TTL seconds, at most DEXPAPRIKA_DAILY calls a day.
+    Saved in ~/.dexpaprika_cache.json so restarts don't spend credits again."""
+    c = _load_dp()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if c.get("day") != today:
+        c["day"], c["used"] = today, 0
     jobs = []
     for (b, q), vs in venues_by_pair.items():
         for v in vs:
             pid = dp_pool_id(v)
             if pid:
                 jobs.append((pid, b, q))
-
-    def one(j):
-        pid, b, q = j
+    now = time.time()
+    stale = [j for j in jobs if now - c["pools"].get(j[0], {}).get("fetched", 0) > DP_TTL]
+    stale.sort(key=lambda j: c["pools"].get(j[0], {}).get("fetched", 0))  # oldest first
+    room = max(0, min(DP_PER_PASS, DP_DAILY - c["used"]))
+    pause = 2.1 if DP_KEY and not _DP_NOKEY[0] else 4.1
+    DP_ERRORS.clear()
+    DP_STATS.update(fetched=0, waiting=max(0, len(stale) - room))
+    for k, (pid, b, q) in enumerate(stale[:room]):
+        if k:
+            time.sleep(pause)
         try:
             d = _dp_pool(pid)
-            px = float(d["last_price"])
-            bt, qt = _eth(d.get("base_token_id", "")), _eth(d.get("quote_token_id", ""))
-            if (bt, qt) == (q, b):
-                px = 1 / px
-            elif (bt, qt) != (b, q):
-                DP_ERRORS["pool has other tokens"] = DP_ERRORS.get("pool has other tokens", 0) + 1
-                return j, None
-            t = d.get("price_time")
-            age = (datetime.now(timezone.utc) - datetime.fromisoformat(t.replace("Z", "+00:00"))).total_seconds() if t else None
-            return j, (px, age)
+            c["pools"][pid] = {"base": _eth(d.get("base_token_id")), "quote": _eth(d.get("quote_token_id")),
+                               "last_price": d.get("last_price"), "price_time": d.get("price_time"), "fetched": time.time()}
+            DP_STATS["fetched"] += 1
         except Exception as e:  # noqa: BLE001
             why = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
             DP_ERRORS[why] = DP_ERRORS.get(why, 0) + 1
-            return j, None
-
-    DP_ERRORS.clear()
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        return {j: r for j, r in ex.map(one, jobs) if r}
+            if why == "HTTP 429":
+                time.sleep(10)
+        c["used"] += 1
+    _save_dp(c)
+    DP_STATS["today"] = c["used"]
+    out, cached = {}, 0
+    now = time.time()
+    for pid, b, q in jobs:
+        e = c["pools"].get(pid)
+        if not e or e.get("last_price") in (None, 0):
+            continue
+        px = float(e["last_price"])
+        if (e["base"], e["quote"]) == (q, b):
+            px = 1 / px
+        elif (e["base"], e["quote"]) != (b, q):
+            DP_ERRORS["pool has other tokens"] = DP_ERRORS.get("pool has other tokens", 0) + 1
+            continue
+        t = e.get("price_time")
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(t.replace("Z", "+00:00"))).total_seconds() if t else None
+        out[(pid, b, q)] = (px, age, now - e["fetched"])
+        cached += 1
+    DP_STATS["cached"] = cached
+    return out
 
 
 # ------------------------------------------------------------------ Uniswap Trading API

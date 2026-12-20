@@ -104,8 +104,9 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
     for v, pay_px, get_px, dpx in priced:
         oc = (f"you pay {pay_px:,.8g} {nb} to buy 1 {na}, you get {get_px:,.8g} {nb} to sell 1 {na}"
               if pay_px and get_px else "no quote (empty or one-sided pool)")
-        dtxt = (f" | DexPaprika {dpx[0]:,.8g} {nb}" + (f" (last trade {dpx[1]:.0f}s ago)" if dpx[1] is not None else "")
-                if dpx else " | DexPaprika: not listed")
+        dtxt = (f" | DexPaprika {dpx[0]:,.8g} {nb}" + (f" (last trade {dpx[1]:.0f}s ago" if dpx[1] is not None else " (")
+                + f", read {dpx[2]:.0f}s ago)"
+                if dpx else " | DexPaprika: not read yet (paced to your key's limit)")
         log(f"  {where(v)}: {oc} [on-chain quote, block {bn:,}, {PROBE.get(a, 1):g} {na}]{dtxt}")
         pools_w.writerow([stamp, bn, f"{na}/{nb}", v.name, v.pool, "0x" + v.config.hex(),
                           f"{pay_px:.12g}" if pay_px else "", f"{get_px:.12g}" if get_px else "",
@@ -275,8 +276,10 @@ def main():
                 log(f"block {bn:,}  gas {g.GAS_PRICE[0] / 1e9:.3f} gwei  ETH ${usd.get(ad.WETH) or 0:,.2f} "
                     f"(best Ethereum ETH/USDC pool quote)")
                 dp = ps.dexpaprika_prices(venues)
-                log(f"DexPaprika: price for {len(dp)} pools"
-                    + (f" (misses: {', '.join(f'{k} x{v}' for k, v in ps.DP_ERRORS.items())})" if ps.DP_ERRORS else ""))
+                st = ps.DP_STATS
+                log(f"DexPaprika: price for {len(dp)} pools ({st['fetched']} asked now, {st['waiting']} wait for the next pass, "
+                    f"{st['today']}/{ps.DP_DAILY} calls today)"
+                    + (f" misses: {', '.join(f'{k} x{v}' for k, v in ps.DP_ERRORS.items())}" if ps.DP_ERRORS else ""))
                 for (a, b), vs in venues.items():
                     if only and f"{SYM.get(a)}/{SYM.get(b)}".upper() not in only:
                         continue
