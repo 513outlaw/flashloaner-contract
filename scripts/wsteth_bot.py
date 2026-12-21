@@ -147,6 +147,7 @@ def main():
     host = urlparse(RPC).netloc
     if LIVE and (any(p in RPC for p in PUBLIC) or "chainstack" not in host):
         sys.exit(f"REFUSED: LIVE on non-Chainstack node ({host}). Live bots never run on public nodes.")
+    if int(rpc("eth_chainId", []), 16) != 1: sys.exit("REFUSED: node is not Ethereum mainnet (chain id != 1). Use the Ethereum node file /root/.eth_rpc, not the Base one.")
     acct = None
     if LIVE:
         from eth_account import Account
