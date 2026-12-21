@@ -94,7 +94,13 @@ class Venue:
         self.config = config if isinstance(config, bytes) else int(config).to_bytes(32, "big")
 
     def step(self, t_in, t_out, amount_in=0):
-        return (amount_in, self.config, self.dex, 0, self.native, self.pool, t_in, t_out)
+        cfg = self.config
+        if self.dex == DEX_CURVE and lo(t_in) != self.a:
+            # Curve config holds coin indices i (of a) and j (of b); selling b means swapping them.
+            c = int.from_bytes(cfg, "big")
+            c = (c & ~0xffff) | ((c >> 8) & 0xff) | ((c & 0xff) << 8)
+            cfg = c.to_bytes(32, "big")
+        return (amount_in, cfg, self.dex, 0, self.native, self.pool, t_in, t_out)
 
     def where(self):
         extra = "" if self.dex not in (DEX_UNI_V4, DEX_EKUBO, DEX_BAL) else f" config/id 0x{self.config.hex()}"
