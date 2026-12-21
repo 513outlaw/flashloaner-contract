@@ -2,7 +2,7 @@
 pragma solidity ^0.8.26;
 
 import "forge-std/Test.sol";
-import {MorphoShooter, MarketParams} from "../src/live/MorphoShooter.sol";
+import {MorphoShooterMulti as MorphoShooter, MarketParams} from "../src/live/MorphoShooterMulti.sol";
 
 interface IMorphoView {
     function idToMarketParams(bytes32 id) external view returns (address, address, address, address, uint256);
@@ -52,10 +52,15 @@ contract MorphoShooterEthForkTest is Test {
         (p.loanToken, p.collateralToken, p.oracle, p.irm, p.lltv) = IMorphoView(MORPHO).idToMarketParams(MARKET);
     }
 
+    function sale(address pool) internal pure returns (MorphoShooter.Step[] memory st) {
+        st = new MorphoShooter.Step[](1);
+        st[0] = MorphoShooter.Step({amountIn: 0, config: 0, dex: 0, minOut: 0, native: false, pool: pool, tokenIn: ONDO, tokenOut: USDC});
+    }
+
     function job(address pool, uint256 minProfit) internal view returns (MorphoShooter.Job memory j) {
         address[] memory b = new address[](1);
         b[0] = BORROWER;
-        j = MorphoShooter.Job({params: params(), borrowers: b, pool: pool, minProfit: minProfit});
+        j = MorphoShooter.Job({params: params(), borrowers: b, sale: sale(pool), minProfit: minProfit});
     }
 
     function test_replay_real_eth_liquidation() public {
@@ -110,7 +115,7 @@ contract MorphoShooterEthForkTest is Test {
         address[] memory b = new address[](1);
         b[0] = address(0xdead);
         MorphoShooter.Job memory j = MorphoShooter.Job({
-            params: params(), borrowers: b, pool: IFactoryV3(UNI_V3).getPool(ONDO, USDC, 3000), minProfit: 1
+            params: params(), borrowers: b, sale: sale(IFactoryV3(UNI_V3).getPool(ONDO, USDC, 3000)), minProfit: 1
         });
         vm.expectRevert(abi.encodeWithSelector(MorphoShooter.NoProfit.selector, 0, 1));
         s.run(j, 1000e6);
