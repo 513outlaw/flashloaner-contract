@@ -53,6 +53,7 @@ contract LiqAddArb {
         uint256 borrow1;    // token1 flash-borrowed
         bool profitIn1;     // count profit in token1 (else token0)
         uint256 minProfit;  // revert unless profit >= this (in the profit coin)
+        bool back;          // also do the flop: after A->B, buy again in B and sell in A (2 buys, 4 swaps, same tx)
     }
 
     error Result(int256 profit, int256 d0, int256 d1, uint256 lp0, uint256 lp1);
@@ -124,7 +125,15 @@ contract LiqAddArb {
         uint256 got = uint256(-(p.buy1 ? a1 : a0));
         // 3. sell in B
         activePool = p.poolB;
-        IV3Pool(p.poolB).swap(address(this), !p.buy1, int256(got), p.buy1 ? MAX_P : MIN_P, "");
+        (a0, a1) = IV3Pool(p.poolB).swap(address(this), !p.buy1, int256(got), p.buy1 ? MAX_P : MIN_P, "");
+        if (p.back) {
+            // 3b. flop: spend what came back from B to buy again in B, then sell that in A
+            uint256 back_ = uint256(-(p.buy1 ? a0 : a1));
+            (a0, a1) = IV3Pool(p.poolB).swap(address(this), p.buy1, int256(back_), p.buy1 ? MIN_P : MAX_P, "");
+            got = uint256(-(p.buy1 ? a1 : a0));
+            activePool = p.poolA;
+            IV3Pool(p.poolA).swap(address(this), !p.buy1, int256(got), p.buy1 ? MAX_P : MIN_P, "");
+        }
         // 4. pull our liquidity (plus the fees it earned) out of A and B
         _remove(p.poolA, lo, hi, L);
         _remove(p.poolB, loB, hiB, LB);
