@@ -124,8 +124,10 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
             log(f"  Uniswap Trading API best route: you pay {(pb / 10 ** db) / (b_out / 10 ** da):,.8g} {nb} to buy 1 {na}, "
                 f"you get {(s_out / 10 ** db) / (pa / 10 ** da):,.8g} {nb} to sell 1 {na} [Uniswap Trading API]")
     live = [v for v, pay_px, get_px, _ in priced if pay_px and get_px]
+    summ = {"pair": f"{na}/{nb}", "pools": len(vs), "live": len(live), "routes": 0, "exact": 0, "go": 0,
+            "go_usd": 0.0, "best": None, "best_txt": "no route (fewer than 2 pools with a quote)"}
     if len(live) < 2:
-        return
+        return summ
     # 2. every pool vs every other pool, both starting coins, every size
     cands = []
     for start, other, probe, ds, do in ((a, b, pa, da, db), (b, a, pb, db, da)):
@@ -168,9 +170,11 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
     exact = round_trips([(s, o, amt, x, y) for _, s, o, amt, x, y in pick], tag)
     gas_eth = GAS_UNITS * g.GAS_PRICE[0] / 1e18
     rows = []
+    summ["routes"] = len(cands)
     for (_, s, o, amt, x, y), gain in zip(pick, exact):
         if gain is None:
             continue
+        summ["exact"] += 1
         ds = dec[s]
         gain_coin = gain / 10 ** ds
         gross_usd = gain_coin * usd[s] if usd.get(s) else None
@@ -193,9 +197,21 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
         log(f"  {go}start {amt / 10 ** dec[s]:g} {ns} (${size_usd:,.0f}): BUY {no} on {where(x)} -> SELL {no} on {where(y)}: "
             f"back {gain_coin:+.8g} {ns}, gas ${gas_usd:.2f}, net ${net:+,.2f} ({pct:+.3f}%)")
     for net, s, o, amt, x, y, gain_coin, gas_usd, size_usd, pct in rows:
+        if net > -1e17:
+            if pct is not None and pct > MIN_NET_PCT:
+                summ["go"] += 1
+                summ["go_usd"] += net
+            if summ["best"] is None or net > summ["best"]:
+                summ["best"] = net
+                summ["best_txt"] = (f"start {amt / 10 ** dec[s]:g} {SYM.get(s, s[:8])}: BUY on {where(x)} -> "
+                                    f"SELL on {where(y)}, net ${net:+,.2f}")
         routes_w.writerow([stamp, bn, f"{na}/{nb}", SYM.get(s, s), amt / 10 ** dec[s], x.name, x.pool, "0x" + x.config.hex(),
                            y.name, y.pool, "0x" + y.config.hex(), f"{gain_coin:.12g}", f"{gas_usd:.4f}" if gas_usd is not None else "",
                            f"{net:.4f}" if net > -1e17 else "", f"{pct:.5f}" if pct is not None else ""])
+    log(f"  TOTAL {na}/{nb}: {summ['live']}/{summ['pools']} pools quoted, {summ['routes']:,} routes checked, "
+        f"{summ['exact']} re-quoted exact, GO {summ['go']}"
+        + (f", best net ${summ['best']:+,.2f}" if summ['best'] is not None else ""))
+    return summ
 
 
 def load_symbols(tokens):
@@ -286,6 +302,10 @@ def save_cache(venues):
         json.dump(rows, f)
 
 
+PASSES = [0]
+RUN_GO = [0, 0.0]
+
+
 def main():
     g.check_nodes()
     pairs = [tuple(ad.lo(x) for x in p) for p in ad.PAIRS]
@@ -338,10 +358,24 @@ def main():
                 log(f"DexPaprika: price for {len(dp)} pools ({st['fetched']} asked now, {st['waiting']} wait for the next pass, "
                     f"{st['today']}/{ps.DP_DAILY} calls today)"
                     + (f" misses: {', '.join(f'{k} x{v}' for k, v in ps.DP_ERRORS.items())}" if ps.DP_ERRORS else ""))
+                sums = []
                 for (a, b), vs in venues.items():
                     if only and f"{SYM.get(a)}/{SYM.get(b)}".upper() not in only:
                         continue
-                    scan_pair(a, b, vs, dec, tag, bn, usd, dp, pw, rw, stamp)
+                    sm = scan_pair(a, b, vs, dec, tag, bn, usd, dp, pw, rw, stamp)
+                    if sm:
+                        sums.append(sm)
+                PASSES[0] += 1
+                go_n = sum(x["go"] for x in sums)
+                go_usd = sum(x["go_usd"] for x in sums)
+                RUN_GO[0] += go_n
+                RUN_GO[1] += go_usd
+                log(f"===== TOTALS block {bn:,}: {len(sums)} pairs, {sum(x['pools'] for x in sums)} pools, "
+                    f"{sum(x['routes'] for x in sums):,} routes checked, GO {go_n} (net ${go_usd:+,.2f}) =====")
+                for x in sorted(sums, key=lambda x: -(x["best"] if x["best"] is not None else -1e18)):
+                    log(f"   {x['pair']:<12} best: {x['best_txt']}")
+                log(f"   since start: {PASSES[0]} passes, GO {RUN_GO[0]} times, total GO net ${RUN_GO[1]:+,.2f} "
+                    f"(scanner only, nothing was sent, not real money)")
                 fp.flush()
                 fr.flush()
             except Exception as e:  # noqa: BLE001
