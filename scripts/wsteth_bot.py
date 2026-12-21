@@ -149,7 +149,7 @@ def main():
         log(f"LIVE as {acct.address} contract {CONTRACT} (owner must be this address)")
     log(f"start mode={'LIVE' if LIVE else 'DRY'} node={host} sizes={SIZES} min=${MIN_USD} pools={ {k: v[1] for k, v in POOLS.items()} }")
     routes = [(b, s) for b in POOLS for s in POOLS if b != s]  # buy wstETH on b, sell on s: every ordered pair = both ways
-    px, src, last, dead = 0, "", 0, set()
+    px, src, last, dead = 0, "", 0, {}  # dead: route -> block it was skipped at; retried every 200 blocks
     while True:
         try:
             n = int(rpc("eth_blockNumber", []), 16)
@@ -157,9 +157,9 @@ def main():
             last = n; blk = hex(n)
             if not px or n % 50 == 0: px, src = eth_usd()
             base = int(rpc("eth_getBlockByNumber", [blk, False])["baseFeePerGas"], 16)
-            qs = quotes(blk, [r for r in routes if r not in dead], SIZES)
+            qs = quotes(blk, [r for r in routes if n - dead.get(r, -10**9) >= 200], SIZES)
             for r, s, d in qs:
-                if d is None and all(x[2] is None for x in qs if x[0] == r): dead.add(r); log(f"route {r[0]}->{r[1]} reverts at every size, skipped (pool not supported by contract?)")
+                if d is None and all(x[2] is None for x in qs if x[0] == r): dead[r] = n; log(f"route {r[0]}->{r[1]} reverts at every size, skipped 200 blocks then retried (pool not supported by contract?)")
             ok = [(d, r, s) for r, s, d in qs if d is not None]
             if not ok: log(f"block {n} no quote returned"); continue
             d, r, s = max(ok)
@@ -183,7 +183,7 @@ def main():
             tip_gwei_wei = tip_total // gas
             tx = {"chainId": 1, "to": CONTRACT, "value": 0, "gas": gas, "type": 2, "nonce": int(rpc("eth_getTransactionCount", [acct.address, "pending"]), 16),
                   "maxPriorityFeePerGas": tip_gwei_wei, "maxFeePerGas": base * 2 + tip_gwei_wei,
-                  "data": calldata(SEL_GO, r, int(s * 1e18), a(WETH) + w(cost + tip_total))}
+                  "data": calldata(SEL_GO, r, int(s * 1e18), a(WETH) + w(cost + tip_total + int(MIN_USD / px * 1e18)))}  # on-chain floor = fees + the minimum net profit
             signed = acct.sign_transaction(tx)
             raw = "0x" + signed.raw_transaction.hex().removeprefix("0x")
             log(f"tx {'0x' + signed.hash.hex().removeprefix('0x')} block {n} bundle {send_bundle(acct, raw, n)}")
