@@ -55,13 +55,13 @@ WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
 # exch: symbol per exchange and whether its price must be inverted (exchange quotes base per quote).
 MARKETS = [
     {"name": "ETH/USDC Uni V3 0.01%", "pool": "0xe0554a476a092703abdb3ef35c80e0d76d32939f",
-     "base_is_t0": False, "bdec": 18, "qdec": 6, "usd_per_quote": "1", "b": "ETH", "q": "USD",
+     "base_is_t0": False, "bdec": 18, "qdec": 6, "usd_per_quote": "1",
      "exch": {"gemini": ("ethusd", False), "coinbase": ("ETH-USD", False), "kraken": ("XETHZUSD", False)}},
     {"name": "ETH/USDT Slipstream 0.0143%", "pool": "0xba9abfdfb7c28e232d853d85c619e4248971aa31",
-     "base_is_t0": True, "bdec": 18, "qdec": 6, "usd_per_quote": "1", "b": "ETH", "q": "USD",
+     "base_is_t0": True, "bdec": 18, "qdec": 6, "usd_per_quote": "1",
      "exch": {"gemini": ("ethusd", False), "coinbase": ("ETH-USD", False), "kraken": ("XETHZUSD", False)}},
     {"name": "WBTC/WETH Slipstream 0.0121%", "pool": "0x4650ff4fe74407859219c8eb9ce5cffc91c7988d",
-     "base_is_t0": True, "bdec": 8, "qdec": 18, "usd_per_quote": "eth", "b": "BTC", "q": "ETH",
+     "base_is_t0": True, "bdec": 8, "qdec": 18, "usd_per_quote": "eth",
      "exch": {"gemini": ("ethbtc", True), "coinbase": ("ETH-BTC", True), "kraken": ("XETHXXBT", True)}},
 ]
 
@@ -144,21 +144,10 @@ def log_row(row):
         w.writerow(row)
 
 
-def safe_quote(pool, zero_for_one, amount_in):
-    try:
-        return pool_quote(pool, zero_for_one, amount_in)
-    except Exception as e:  # node timeout / 429: skip this quote, try again next round
-        print(f"  pool quote failed for {pool}: {e}", flush=True)
-        return None
-
-
 def main():
     day_pnl, day = 0.0, datetime.now(timezone.utc).date()
     paper_pnl = 0.0
     max_trade = PAPER_USD * MAX_POS_PCT / 100
-    # Paper inventory per venue, in coins. Start: capital split evenly over ETH, USD, BTC on chain and on the
-    # exchange (priced at the first round). A paper trade only counts if both venues hold enough to fund it.
-    inv = None
     print(f"PAPER ONLY. exchange={EXCHANGE} taker={TAKER*100:.3f}% capital=${PAPER_USD:,.0f} "
           f"max per trade=${max_trade:,.0f} min net={MIN_NET_PCT}% node={RPC.split('/')[2]}", flush=True)
     while True:
@@ -175,15 +164,6 @@ def main():
             eth_usd = (ethusd_b[0][0] + ethusd_a[0][0]) / 2
         except Exception as e:  # node or exchange hiccup: try again next round
             print(f"{now:%H:%M:%S} skipped round: {e}", flush=True); time.sleep(max(LOOP, 5)); continue
-        if inv is None:
-            try:
-                bb, ba = book(*MARKETS[2]["exch"][EXCHANGE])
-                btc_eth = (bb[0][0] + ba[0][0]) / 2
-            except Exception as e:
-                print(f"{now:%H:%M:%S} skipped round: {e}", flush=True); time.sleep(max(LOOP, 5)); continue
-            each = PAPER_USD / 6
-            inv = {v: {"USD": each, "ETH": each / eth_usd, "BTC": each / eth_usd / btc_eth} for v in ("chain", "exch")}
-            print(f"paper inventory per venue: ${each:,.0f} each of USD, ETH, BTC", flush=True)
         cost_usd = gas_price * GAS_UNITS / 1e18 * eth_usd + TIP_USD
         best = None
         for m in MARKETS:
@@ -198,7 +178,7 @@ def main():
                     continue
                 base = size / usd_q / mid_q
                 # A: sell base in pool, buy it back on the exchange
-                out_q = safe_quote(m["pool"], m["base_is_t0"], base * 10 ** m["bdec"])
+                out_q = pool_quote(m["pool"], m["base_is_t0"], base * 10 ** m["bdec"])
                 back = buy_base(asks, base)
                 if out_q and back:
                     net = (out_q / 10 ** m["qdec"] - back) * usd_q - cost_usd
@@ -211,20 +191,13 @@ def main():
                            "pool": m["pool"], "dir": "A sell in pool, buy on exchange", "size_usd": size,
                            "net_usd": round(net, 4), "net_pct": round(pct, 4), "gas_tip_usd": round(cost_usd, 4),
                            "exchange": EXCHANGE, "taker_pct": TAKER * 100, "paper_trade": pct >= MIN_NET_PCT}
-                    if row["paper_trade"]:
-                        oq = out_q / 10 ** m["qdec"]
-                        if inv["chain"][m["b"]] < base or inv["exch"][m["q"]] < back:
-                            row["paper_trade"] = "no inventory"
-                        else:
-                            inv["chain"][m["b"]] -= base; inv["chain"][m["q"]] += oq
-                            inv["exch"][m["q"]] -= back; inv["exch"][m["b"]] += base
                     log_row(row)
-                    if row["paper_trade"] is True:
+                    if row["paper_trade"]:
                         paper_pnl += net; day_pnl += net
                         print(f"{now:%H:%M:%S} PAPER TRADE {m['name']} A ${size:.0f}: net ${net:.2f}", flush=True)
                 # B: buy base in pool with quote, sell base on the exchange
                 q_in = base * mid_q
-                got_b = safe_quote(m["pool"], not m["base_is_t0"], q_in * 10 ** m["qdec"])
+                got_b = pool_quote(m["pool"], not m["base_is_t0"], q_in * 10 ** m["qdec"])
                 if got_b:
                     sold = sell_base(bids, got_b / 10 ** m["bdec"])
                     if sold:
@@ -237,15 +210,8 @@ def main():
                                "net_usd": round(net, 4), "net_pct": round(pct, 4),
                                "gas_tip_usd": round(cost_usd, 4), "exchange": EXCHANGE, "taker_pct": TAKER * 100,
                                "paper_trade": pct >= MIN_NET_PCT}
-                        if row["paper_trade"]:
-                            gb = got_b / 10 ** m["bdec"]
-                            if inv["chain"][m["q"]] < q_in or inv["exch"][m["b"]] < gb:
-                                row["paper_trade"] = "no inventory"
-                            else:
-                                inv["chain"][m["q"]] -= q_in; inv["chain"][m["b"]] += gb
-                                inv["exch"][m["b"]] -= gb; inv["exch"][m["q"]] += sold
                         log_row(row)
-                        if row["paper_trade"] is True:
+                        if row["paper_trade"]:
                             paper_pnl += net; day_pnl += net
                             print(f"{now:%H:%M:%S} PAPER TRADE {m['name']} B ${size:.0f}: net ${net:.2f}", flush=True)
                         if best is None or net > best[0]:
