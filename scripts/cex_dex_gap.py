@@ -34,7 +34,7 @@ Settings (env):
 Not added from Hummingbot's list: Dexalot (order book only over websocket), XRP Ledger (only IOU tokens, not
 the ETH/BTC/USDC/USDT these pairs use), Derive (API gives top-of-book only), Aevo (no public spot book found),
 and the perps-only venues (dYdX, GRVT, Pacifica, Evedex, Decibel, Architect, Kalshi).
-  MIN_NET_PCT    rows at/above this are marked GO   default 0.3
+  MIN_NET_PCT    rows above this % are marked GO     default 0 (any profit after all costs)
   SHOW           rows printed per pair and size      default 5
   POOLS_FILE     reuse a pools_found.json written by all_dex_watcher.py instead of discovering again
 Each run also appends every row to cex_dex_gaps.csv.
@@ -81,7 +81,7 @@ S_RUN = ad.keccak(text="run(address,bytes[])")[:4]
 
 SIZES_USD = [float(x) for x in (os.environ.get("SIZES_USD") or "1000,10000,50000").split(",") if x.strip()]
 LOOP = float(os.environ.get("LOOP_SECONDS") or 0)
-MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0.3)
+MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0)
 SHOW = int(os.environ.get("SHOW") or 5)
 ALL_EXCHANGES = ("binance,coinbase,kraken,okx,bybit,gemini,bitstamp,cryptocom,bitfinex,kucoin,gate,mexc,bitget,htx,upbit,"
                  "backpack,bingx,bitrue,bitmart,btcmarkets,foxbit,ndax,lambdaplex,hyperliquid,lighter")
@@ -677,7 +677,7 @@ def scan(venues, dec, writer):
                 continue
             log(f"--- {label}  ${s:,.0f}  ({len(rs)} exchange x pool x direction checked)")
             for r in rs[:SHOW]:
-                go = "GO " if r["pct"] >= MIN_NET_PCT else "   "
+                go = "GO " if r["pct"] > MIN_NET_PCT else "   "
                 stale = "  STALE BOOK" if r["age"] > STALE_SECONDS else ""
                 dex_txt = f"{r['v'].where()} {ccy}{r['dex_px']:,.6g}{unit}"
                 cex_txt = f"{ex_name(r['ex']).capitalize()} {r['sym']} {ccy}{r['cex_px']:,.6g}{unit}"
