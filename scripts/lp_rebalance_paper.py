@@ -123,7 +123,7 @@ def main():
     pos = open_pos(st, CAPITAL)
     fees_usd = 0.0; costs = 0.0; rebal = 0; blocks = 0; inrange_blocks = 0
     last = st; last_block = int(rpc_batch([("eth_blockNumber", [])])[0], 16)
-    start = time.time()
+    start = time.time(); next_log = last_block
     with open(CSV_OUT, "a", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["utc", "block", "tick", "lo", "hi", "in_range", "fees_usd", "costs_usd", "lp_value_usd", "hodl_usd", "net_vs_hodl_usd", "rebalances"])
@@ -160,7 +160,8 @@ def main():
                 a0, a1 = amounts_for_L(pos["L"], st["sp"], pos["sa"], pos["sb"]); lp_val = a0 * st["usd0"] + a1 * st["usd1"]
             last = st
             net = lp_val + fees_usd - costs - hodl
-            if blocks % LOG_EVERY < (bn - last_block + 1) or blocks <= 1:
+            if bn >= next_log:
+                next_log = bn + LOG_EVERY
                 now = datetime.now(timezone.utc).strftime("%H:%M:%S")
                 hrs = (time.time() - start) / 3600
                 print(f"{now} block {bn} tick {st['tick']} band [{pos['lo']},{pos['hi']}) in-range {inrange_blocks}/{blocks} | fees ${fees_usd:,.2f} costs ${costs:,.2f} | LP ${lp_val:,.0f} vs hold ${hodl:,.0f} | NET vs hold ${net:+,.2f} | rebal {rebal} | {hrs:.2f}h")
