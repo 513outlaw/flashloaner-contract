@@ -28,7 +28,9 @@ import alldex as ad  # noqa: E402
 import price_sources as ps  # noqa: E402
 
 mw, log = g.mw, g.log
-SIZES = [float(x) for x in (os.environ.get("SIZES") or "1,5,20,100,400").split(",") if x.strip()]
+SIZES = [float(x) for x in (os.environ.get("SIZES") or "1,2,5,10,15").split(",") if x.strip()]
+# Biggest trade, in ETH (other coins: the same dollar value). Jason Dec 20: 0.75 ETH.
+MAX_ETH = float(os.environ.get("MAX_ETH") or 0.75)
 TOP_EXACT = int(os.environ.get("TOP_EXACT") or 5)
 SHOW = int(os.environ.get("SHOW") or 5)
 MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0)
@@ -127,8 +129,15 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
     # 2. every pool vs every other pool, both starting coins, every size
     cands = []
     for start, other, probe, ds, do in ((a, b, pa, da, db), (b, a, pb, db, da)):
+        cap = None
+        if usd.get(ad.WETH) and usd.get(start):
+            cap = int(MAX_ETH * usd[ad.WETH] / usd[start] * 10 ** ds)  # MAX_ETH worth of the starting coin
         for m in SIZES:
             amt = int(probe * m)
+            if cap is not None and amt > cap:
+                amt = cap
+            if amt <= 0 or any(c[1] == start and c[3] == amt for c in cands):
+                continue
             first = legs([(x, start, other, amt) for x in live], tag)
             got = [(x, o) for x, o in zip(live, first) if o]
             if not got:
