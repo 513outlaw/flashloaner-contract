@@ -13,6 +13,9 @@ Re-centring is charged the pool fee on half the position plus a gas allowance.
 Env: RPC (default https://mainnet.base.org, free), POOL, USD_POOL (token0 or token1 of POOL vs USDC,
 default Base Uni V3 WETH/USDC 0.05%), CAPITAL_USD, HALF_WIDTH_TICKS, GAS_USD (per rebalance),
 POLL_SECONDS, LOG_EVERY (blocks), CSV (output file).
+Debt mode (Aave interestRateModes=2 / Revert Lend style: part of the LP is borrowed and kept as debt):
+DEBT_USD (how much of CAPITAL_USD is borrowed, default 0), DEBT_APR (variable borrow rate, e.g. 0.06;
+read it live from the lender, default 0). Interest is charged per second and taken out of NET.
 """
 import csv, json, math, os, sys, time, urllib.request
 from datetime import datetime, timezone
@@ -26,6 +29,8 @@ HALF = int(os.environ.get("HALF_WIDTH_TICKS", "50"))
 GAS_USD = float(os.environ.get("GAS_USD", "0.02"))
 POLL = float(os.environ.get("POLL_SECONDS", "2"))
 LOG_EVERY = int(os.environ.get("LOG_EVERY", "30"))
+DEBT = float(os.environ.get("DEBT_USD", "0"))
+DEBT_APR = float(os.environ.get("DEBT_APR", "0"))
 CSV_OUT = os.environ.get("CSV", "lp_paper.csv")
 Q128 = 2 ** 128
 
@@ -126,7 +131,7 @@ def main():
     start = time.time(); next_log = last_block
     with open(CSV_OUT, "a", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["utc", "block", "tick", "lo", "hi", "in_range", "fees_usd", "costs_usd", "lp_value_usd", "hodl_usd", "net_vs_hodl_usd", "rebalances"])
+        w.writerow(["utc", "block", "tick", "lo", "hi", "in_range", "fees_usd", "costs_usd", "lp_value_usd", "debt_interest_usd", "hodl_usd", "net_vs_hodl_usd", "rebalances"])
         while True:
             time.sleep(POLL)
             try:
@@ -159,13 +164,14 @@ def main():
                 print(f"block {bn}: tick {st['tick']} left [{old['lo']},{old['hi']}) -> re-centre [{pos['lo']},{pos['hi']}) cost ${c:,.2f}")
                 a0, a1 = amounts_for_L(pos["L"], st["sp"], pos["sa"], pos["sb"]); lp_val = a0 * st["usd0"] + a1 * st["usd1"]
             last = st
-            net = lp_val + fees_usd - costs - hodl
+            hrs = (time.time() - start) / 3600
+            interest = DEBT * DEBT_APR * hrs / 8760
+            net = lp_val + fees_usd - costs - interest - hodl
             if bn >= next_log:
                 next_log = bn + LOG_EVERY
                 now = datetime.now(timezone.utc).strftime("%H:%M:%S")
-                hrs = (time.time() - start) / 3600
-                print(f"{now} block {bn} tick {st['tick']} band [{pos['lo']},{pos['hi']}) in-range {inrange_blocks}/{blocks} | fees ${fees_usd:,.2f} costs ${costs:,.2f} | LP ${lp_val:,.0f} vs hold ${hodl:,.0f} | NET vs hold ${net:+,.2f} | rebal {rebal} | {hrs:.2f}h")
-                w.writerow([now, bn, st["tick"], pos["lo"], pos["hi"], int(inr), round(fees_usd, 4), round(costs, 4), round(lp_val, 2), round(hodl, 2), round(net, 4), rebal])
+                print(f"{now} block {bn} tick {st['tick']} band [{pos['lo']},{pos['hi']}) in-range {inrange_blocks}/{blocks} | fees ${fees_usd:,.2f} costs ${costs:,.2f} debt int ${interest:,.2f} | LP ${lp_val:,.0f} vs hold ${hodl:,.0f} | NET vs hold ${net:+,.2f} | rebal {rebal} | {hrs:.2f}h")
+                w.writerow([now, bn, st["tick"], pos["lo"], pos["hi"], int(inr), round(fees_usd, 4), round(costs, 4), round(lp_val, 2), round(interest, 4), round(hodl, 2), round(net, 4), rebal])
                 fh.flush()
 
 
