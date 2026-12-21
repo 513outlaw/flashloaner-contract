@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Ethereum Aave V3 liquidation bot (pairs with src/live/AaveLiqFlashEth.sol).
+"""Ethereum liquidation bot: Aave V3 AND Morpho Blue (pairs with src/live/AaveLiqFlashEth.sol
+and src/live/MorphoShooter.sol).
 
-Each block:
+One line per block (stream it with tail -f):
+  2026-12-21 12:00:01 block 26,700,000 | AAVE checked 4321 lowest HF 1.0123 0x<borrower> debt $1,234
+  | MORPHO checked 812 in 19 markets lowest HF 1.0345 0x<borrower> debt $5,678 (loan USDC)
+A line starting "!!" is a liquidatable borrower; the lines under it show the simulated route and net.
+
+AAVE side, each block:
   1. reads the health factor of every known borrower (Multicall3)
   2. for anyone below 1.00 picks their biggest debt and biggest collateral
   3. tries every Uniswap V3 route (all fee tiers, direct and via WETH/USDC/USDT) and both flash
@@ -9,12 +15,24 @@ Each block:
   4. net = profit - gas at the current base fee + tip. Fires only if net >= MIN_PROFIT_USD
   5. LIVE=1: sends go(...) as a PRIVATE bundle (Flashbots + builders), never the public mempool
 
+MORPHO side, each block:
+  1. loads every Morpho Blue Ethereum market that had a Borrow in the last MORPHO_LOOKBACK blocks and
+     every borrower in it, reads each position + the market's oracle price (Multicall3)
+  2. health factor = (collateral * oracle price * LLTV) / debt, exactly Morpho's own formula
+  3. for anyone under 1.00 simulates MorphoShooter.run() (eth_call) on every Uniswap V3 pool that sells
+     the collateral for the loan token -> exact profit, net of gas + tip, in USD from the Aave oracle
+  4. LIVE=1: sends run(...) as a private bundle with minProfit = 80% of the simulated profit
+
 Default is DRY RUN: prints what it would do, sends nothing.
 Dry run needs only the stdlib. LIVE needs `pip install eth-account`.
 
 Env:
   RPC_URL         Ethereum RPC. Dry runs: a FREE public node. Paid Chainstack node only with LIVE=1.
-  LIQ_CONTRACT    deployed AaveLiqFlashEth address (needed for quote/live)
+  LIQ_CONTRACT    deployed AaveLiqFlashEth address (needed for Aave quote/live)
+  MORPHO_CONTRACT deployed MorphoShooter address (needed for Morpho quote/live)
+  OWNER           operator wallet of MorphoShooter, used as the eth_call sender (no key needed)
+  VENUES          aave,morpho (default both)
+  MORPHO_LOOKBACK blocks of Morpho Borrow logs to load at start (default 200000)
   LIVE=1          really send (needs PRIVATE_KEY in env or PRIVATE_KEY_FILE; never in the repo)
   MIN_PROFIT_USD  net profit after gas needed to fire (default 5)
   TIP_SHARE       share of gross profit paid to the builder as tip (default 0.5)
@@ -49,6 +67,14 @@ ZERO = "0x" + "0" * 40
 WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
 USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 USDT = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+MORPHO = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb"
+M_BORROW_TOPIC = "0x570954540bed6b1304a87dfe815a5eda4a648f7097a16240dcd85c9b5fd42a43"
+VENUES = [v.strip() for v in os.environ.get("VENUES", "aave,morpho").split(",")]
+MORPHO_SHOOTER = os.environ.get("MORPHO_CONTRACT", "").lower()
+MORPHO_LOOKBACK = int(os.environ.get("MORPHO_LOOKBACK", "200000"))
+OWNER_ADDR = os.environ.get("OWNER", ZERO)
+S_RUN, E_NOPROFIT = "00f62598", "31708d59"   # run(((address,address,address,address,uint256),address[],address,uint256),uint256), NoProfit(uint256,uint256)
+HUGE = 1 << 200
 MIDS = [WETH, USDC, USDT]
 FEES = [100, 500, 3000, 10000]
 GAS_GUESS = 900_000          # used if eth_estimateGas fails
@@ -79,9 +105,13 @@ def words(h):
 
 
 def multicall(to, datas):
-    """Multicall3.aggregate((address,bytes)[]) -> list of return hex."""
+    """Multicall3.aggregate((address,bytes)[]) on one target -> list of return hex."""
+    return multicall_multi([(to, d) for d in datas])
+
+
+def multicall_multi(calls):
     elems = []
-    for d in datas:
+    for to, d in calls:
         d = d[2:]
         pad = (64 - len(d) % 64) % 64
         elems.append(a(to) + w(64) + w(len(d) // 2) + d + "0" * pad)
@@ -235,18 +265,221 @@ def send_private(raw_tx, block):
                 print("   bundle err", url, str(e)[:80])
 
 
-def build_raw(route_args, gas, base, prio):
+def build_raw(route_args, gas, base, prio, to=None):
     from eth_account import Account
     key = os.environ.get("PRIVATE_KEY") or open(os.environ["PRIVATE_KEY_FILE"]).read().strip()
     acct = Account.from_key(key)
     nonce = int(rpc("eth_getTransactionCount", [acct.address, "pending"]), 16)
     from eth_utils import to_checksum_address
-    tx = {"type": 2, "chainId": 1, "to": to_checksum_address(LIQ_CS), "data": route_args, "gas": gas, "nonce": nonce,
+    tx = {"type": 2, "chainId": 1, "to": to_checksum_address(to or LIQ_CS), "data": route_args, "gas": gas, "nonce": nonce,
           "value": 0, "maxPriorityFeePerGas": prio, "maxFeePerGas": base * 2 + prio}
     return "0x" + Account.sign_transaction(tx, key).raw_transaction.hex().replace("0x", "")
 
 
 LIQ_CS = LIQ
+
+
+def ts():
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+
+def aave_block(b, users):
+    """Check every Aave borrower. Returns (checked, lowest) with lowest = (hf, user, debt_usd) or None."""
+    checked, lowest = 0, None
+    for i in range(0, len(users), 200):
+        chunk = users[i:i + 200]
+        try:
+            outs = multicall(POOL, ["0xbf92857c" + a(u) for u in chunk])
+        except Exception as e:
+            print("multicall err", e)
+            continue
+        for u, o in zip(chunk, outs):
+            W = words(o)
+            if len(W) < 6 or W[1] == 0:
+                continue
+            debt = W[1] / 1e8
+            if debt < MIN_DEBT:
+                continue
+            checked += 1
+            hf = W[5] / 1e18
+            if lowest is None or hf < lowest[0]:
+                lowest = (hf, u, debt)
+            if hf < 1.0:
+                handle(u, hf, debt, b)
+    return checked, lowest
+
+
+# ------------------------------------------------------------------ Morpho Blue
+_mkt = {}      # market id -> dict(params=(loan, coll, oracle, irm, lltv), users=set)
+_px_cache = {}  # token -> (time, usd price or None)
+
+
+def usd_price(t):
+    """USD price from the Aave oracle (cached 60 s). None if Aave does not list the token: never guessed."""
+    c = _px_cache.get(t)
+    if c and time.time() - c[0] < 60:
+        return c[1]
+    try:
+        p = price(t)
+    except Exception:
+        p = None
+    _px_cache[t] = (time.time(), p)
+    return p
+
+
+def morpho_load(start, head):
+    """Add every (market, borrower) from Borrow logs in [start, head). Returns number of new borrowers."""
+    new, step = 0, 5000
+    for b in range(start, head, step):
+        try:
+            logs = rpc("eth_getLogs", [{"address": MORPHO, "topics": [M_BORROW_TOPIC],
+                                        "fromBlock": hex(b), "toBlock": hex(min(head, b + step - 1))}])
+        except Exception as e:
+            print("morpho logs err", b, e)
+            continue
+        for lg in logs:
+            mid, user = lg["topics"][1], "0x" + lg["topics"][2][-40:]
+            m = _mkt.get(mid)
+            if m is None:
+                W = words(call(MORPHO, "0x2c3c9157" + mid[2:]))
+                m = _mkt[mid] = {"params": tuple("0x" + format(x, "040x") for x in W[:4]) + (W[4],), "users": set()}
+            if user not in m["users"]:
+                m["users"].add(user)
+                new += 1
+    return new
+
+
+def morpho_block(b):
+    """Check every Morpho borrower. Returns (checked, markets, lowest); lowest = (hf, user, debt_usd|None, loan, mid)."""
+    ids = [i for i, m in _mkt.items() if m["users"]]
+    if not ids:
+        return 0, 0, None
+    calls = []
+    for i in ids:
+        calls.append((MORPHO, "0x5c60e39a" + i[2:]))
+        calls.append((_mkt[i]["params"][2], "0xa035b1fe"))
+    try:
+        res = multicall_multi(calls)
+    except Exception as e:
+        print("morpho market read err", e)
+        return 0, 0, None
+    state = {}
+    for k, i in enumerate(ids):
+        mw, pw = words(res[2 * k]), words(res[2 * k + 1])
+        if len(mw) < 6 or not pw:
+            continue                      # market with a broken oracle: cannot be priced, skip it
+        state[i] = (mw[2], mw[3], pw[0])  # totalBorrowAssets, totalBorrowShares, oracle price (1e36 scale)
+    pairs = [(i, u) for i in state for u in sorted(_mkt[i]["users"])]
+    checked, lowest, liq = 0, None, {}
+    for c0 in range(0, len(pairs), 300):
+        chunk = pairs[c0:c0 + 300]
+        try:
+            outs = multicall_multi([(MORPHO, "0x93c52062" + i[2:] + a(u)) for i, u in chunk])
+        except Exception as e:
+            print("morpho position read err", e)
+            continue
+        for (i, u), o in zip(chunk, outs):
+            W = words(o)
+            if len(W) < 3:
+                continue
+            shares, coll = W[1], W[2]
+            if shares == 0:
+                _mkt[i]["users"].discard(u)   # repaid; a new Borrow log brings them back
+                continue
+            tba, tbs, px = state[i]
+            borrowed = -(-shares * (tba + 1) // (tbs + 10 ** 6))            # Morpho rounds debt up
+            max_borrow = coll * px // 10 ** 36 * _mkt[i]["params"][4] // 10 ** 18
+            hf = max_borrow / borrowed if borrowed else 9e9
+            loan = _mkt[i]["params"][0]
+            p = usd_price(loan)
+            usd = borrowed / 10 ** decimals(loan) * p if p else None
+            if usd is not None and usd < MIN_DEBT:
+                continue
+            checked += 1
+            if lowest is None or hf < lowest[0]:
+                lowest = (hf, u, usd, loan, i)
+            if hf < 1.0:
+                liq.setdefault(i, []).append((u, hf, borrowed, usd))
+    for i, items in liq.items():
+        morpho_handle(i, items, b)
+    return checked, len(state), lowest
+
+
+def run_data(params, borrowers, pool, minp, flash):
+    loan, coll, orc, irm, lltv = params
+    job = (a(loan) + a(coll) + a(orc) + a(irm) + w(lltv) + w(8 * 32) + a(pool) + w(minp)
+           + w(len(borrowers)) + "".join(a(x) for x in borrowers))
+    return "0x" + S_RUN + w(64) + w(flash) + job
+
+
+def morpho_sim(params, borrowers, pool, flash):
+    """eth_call MorphoShooter.run() with an impossible minProfit: it reverts NoProfit(have, want), `have` = profit."""
+    try:
+        rpc("eth_call", [{"from": OWNER_ADDR, "to": MORPHO_SHOOTER,
+                          "data": run_data(params, borrowers, pool, HUGE, flash)}, "latest"])
+    except RuntimeError as e:
+        err = e.args[0]
+        data = err.get("data", "") if isinstance(err, dict) else ""
+        if data.startswith("0x" + E_NOPROFIT):
+            return words(data[10:])[0]
+    return None
+
+
+def morpho_handle(mid, items, b):
+    params = _mkt[mid]["params"]
+    loan, coll = params[0], params[1]
+    for u, hf, borrowed, usd in items:
+        print(f"!! block {b} MORPHO LIQUIDATABLE {u} HF {hf:.4f} debt {borrowed / 10 ** decimals(loan):,.4f} "
+              f"of loan token {loan} ({'$%s' % format(usd, ',.0f') if usd else 'no USD price'}) "
+              f"collateral {coll} market {mid}")
+    if not MORPHO_SHOOTER:
+        print("   (set MORPHO_CONTRACT and OWNER to simulate the trade)")
+        return
+    pxl, ethpx, base = usd_price(loan), price(WETH), gas_prices()
+    if not pxl:
+        print("   loan token has no Aave oracle price, cannot value the profit in USD: skipped")
+        return
+    flash = int(sum(x[2] for x in items) * 1.02) + 1000
+    borrowers = [x[0] for x in items]
+    best = None
+    for fee in FEES:
+        pool = uni_pool(coll, loan, fee)
+        if not pool:
+            continue
+        have = morpho_sim(params, borrowers, pool, flash)
+        if have is None:
+            continue
+        gross = have / 10 ** decimals(loan) * pxl
+        try:
+            gas = int(int(rpc("eth_estimateGas", [{"from": OWNER_ADDR, "to": MORPHO_SHOOTER,
+                      "data": run_data(params, borrowers, pool, 0, flash)}]), 16) * 1.2)
+        except Exception:
+            gas = 600_000 + 150_000 * len(borrowers)
+        prio = max(MIN_PRIO, min(MAX_PRIO, int(max(gross, 0) / ethpx * 1e18 * TIP_SHARE / gas)))
+        net = gross - gas * (base + prio) / 1e18 * ethpx
+        print(f"   Uni V3 fee {fee} pool {pool}: profit {have / 10 ** decimals(loan):,.4f} = ${gross:,.2f}, NET ${net:,.2f} after gas+tip")
+        if best is None or net > best[0]:
+            best = (net, have, pool, gas, prio)
+    if not best:
+        print("   no Uniswap V3 pool for this collateral/loan quoted a profit")
+        return
+    net, have, pool, gas, prio = best
+    if net < MIN_PROFIT:
+        print(f"   best NET ${net:,.2f} < MIN_PROFIT_USD ${MIN_PROFIT:,.2f}: not firing")
+        return
+    if not LIVE:
+        print(f"   DRY RUN: would send run() via pool {pool} as a private bundle (NET ${net:,.2f})")
+        return
+    raw = build_raw(run_data(params, borrowers, pool, int(have * 0.8), flash), gas, base, prio, to=MORPHO_SHOOTER)
+    send_private(raw, b)
+
+
+def fmt_low(name, checked, extra, lowest):
+    if lowest is None:
+        return f"{name} checked {checked} {extra}lowest n/a"
+    hf, u, usd = lowest[0], lowest[1], lowest[2]
+    d = f"${usd:,.0f}" if usd is not None else "n/a USD"
+    return f"{name} checked {checked} {extra}lowest HF {hf:.4f} {u} debt {d}"
 
 
 def main():
@@ -255,8 +488,14 @@ def main():
     if LIVE and "publicnode" in RPC:
         sys.exit("refusing LIVE on a public node")
     head = int(rpc("eth_blockNumber", []), 16)
-    users = sorted(load_borrowers_range(max(0, head - LOOKBACK), head))
-    print(f"{len(users)} Aave ETH borrowers loaded (last {LOOKBACK} blocks). LIVE={LIVE}")
+    users, mhead = [], head
+    if "aave" in VENUES:
+        users = sorted(load_borrowers_range(max(0, head - LOOKBACK), head))
+        print(f"{len(users)} Aave ETH borrowers loaded (last {LOOKBACK} blocks).")
+    if "morpho" in VENUES:
+        n = morpho_load(max(0, head - MORPHO_LOOKBACK), head)
+        print(f"{n} Morpho borrowers in {len(_mkt)} markets loaded (last {MORPHO_LOOKBACK} blocks).")
+    print(f"LIVE={LIVE} venues={VENUES}")
     last = 0
     while True:
         b = int(rpc("eth_blockNumber", []), 16)
@@ -266,25 +505,22 @@ def main():
         last = b
         if b - head >= 50:  # new borrowers every ~10 min
             try:
-                users = sorted(set(users) | load_borrowers_range(head, b))
+                if "aave" in VENUES:
+                    users = sorted(set(users) | load_borrowers_range(head, b))
+                if "morpho" in VENUES:
+                    morpho_load(head, b)
                 head = b
             except Exception as e:
                 print("refresh err", e)
-        for i in range(0, len(users), 200):
-            chunk = users[i:i + 200]
-            try:
-                outs = multicall(POOL, ["0xbf92857c" + a(u) for u in chunk])
-            except Exception as e:
-                print("multicall err", e)
-                continue
-            for u, o in zip(chunk, outs):
-                W = words(o)
-                if len(W) < 6 or W[1] == 0:
-                    continue
-                hf = W[5] / 1e18
-                if hf >= 1.0 or W[1] / 1e8 < MIN_DEBT:
-                    continue
-                handle(u, hf, W[1] / 1e8, b)
+        parts = []
+        if "aave" in VENUES:
+            c, low = aave_block(b, users)
+            parts.append(fmt_low("AAVE", c, "", low))
+        if "morpho" in VENUES:
+            c, nm, low = morpho_block(b)
+            tail = f" (loan {low[3]} market {low[4]})" if low else ""
+            parts.append(fmt_low("MORPHO", c, f"in {nm} markets ", low) + tail)
+        print(f"{ts()} block {b:,} | " + " | ".join(parts), flush=True)
 
 
 def handle(u, hf, debt_usd, b):
