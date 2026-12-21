@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Dedicated wstETH/WETH arb bot. Watches 3 pools, tries every ordered pool pair (both ways) at several sizes
 every block, and FIRES through MultiTokenArb.go() as a private bundle when net profit >= MIN_PROFIT_USD.
-Without LIVE=1 it is a dry run: it quotes and logs what it would send, sends nothing.
+It FIRES by default (no dry run). DRY=1 is the only way to turn sending off.
 
 Pools (all on Ethereum mainnet, wstETH/WETH):
   ekubo  V3 id 0xb89fdd4fd0d3c76a4fd33d668df345c590e66a33a38d33d1a5fce19b441f31a1 (core 0x00000000000014aA86C5d3c41765bb24e11bd701, fee 0.005%)
@@ -10,13 +10,13 @@ Pools (all on Ethereum mainnet, wstETH/WETH):
 Loan: Morpho 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb (0 fee), WETH. Contract: MultiTokenArb (default below).
 Numbers: profit = MultiTokenArb.quote() run by eth_call on the node at the block (the pools' own maths), minus gas and builder tip.
 ETH/USD: DexPaprika (key /root/.dexpaprika_key) first, Chainlink 0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419 if that fails; the log names which.
-Env: RPC_URL (required), LIVE=1, MIN_PROFIT_USD=0.5, SIZES=0.1,0.5,1,2,5 (WETH), TIP_SHARE=0.5, CONTRACT, PRIVATE_KEY, LOG
+Env: RPC_URL (required), DRY=1 (off switch), MIN_PROFIT_USD=0.5, SIZES=0.1,0.5,1,2,5 (WETH), TIP_SHARE=0.5, CONTRACT, PRIVATE_KEY, LOG
 """
 import getpass, json, os, sys, time, urllib.request
 from urllib.parse import urlparse
 
 RPC = os.environ.get("RPC_URL", "")
-LIVE = os.environ.get("LIVE") == "1"
+LIVE = os.environ.get("DRY") != "1"  # fires by default; DRY=1 only to quote and log
 CONTRACT = os.environ.get("CONTRACT", "0xA982d37E050d9910eB2733764eFdEC440de333Fa")
 MIN_USD = float(os.environ.get("MIN_PROFIT_USD", "0.5"))
 SIZES = [float(x) for x in os.environ.get("SIZES", "0.1,0.5,1,2,5").split(",")]
