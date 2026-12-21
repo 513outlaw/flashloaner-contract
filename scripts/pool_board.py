@@ -144,13 +144,18 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
                     cands.append((est / amt, start, other, amt, x, y))
     cands.sort(key=lambda c: -c[0])
     pick, seen = [], set()
-    for c in cands:
-        k = (c[1], c[3], id(c[4]), id(c[5]))
-        if k not in seen:
-            seen.add(k)
-            pick.append(c)
-        if len(pick) >= TOP_EXACT * 2:
-            break
+    for st in (a, b):  # re-quote the best TOP_EXACT*2 routes for EACH starting coin, so both directions get checked
+        n = 0
+        for c in cands:
+            if c[1] != st:
+                continue
+            k = (c[1], c[3], id(c[4]), id(c[5]))
+            if k not in seen:
+                seen.add(k)
+                pick.append(c)
+                n += 1
+            if n >= TOP_EXACT * 2:
+                break
     exact = round_trips([(s, o, amt, x, y) for _, s, o, amt, x, y in pick], tag)
     gas_eth = GAS_UNITS * g.GAS_PRICE[0] / 1e18
     rows = []
@@ -166,8 +171,10 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
         pct = 100 * net_usd / size_usd if net_usd is not None and size_usd else None
         rows.append((net_usd if net_usd is not None else -1e18, s, o, amt, x, y, gain_coin, gas_usd, size_usd, pct))
     rows.sort(key=lambda r: -r[0])
-    log(f"  best of {len(cands)} pool-vs-pool routes (exact flash-loan round trip, Morpho 0 fee):")
-    for net, s, o, amt, x, y, gain_coin, gas_usd, size_usd, pct in rows[:SHOW]:
+    log(f"  best of {len(cands)} pool-vs-pool routes, top {SHOW} starting with {SYM.get(a, a[:10])} then top {SHOW} starting with {SYM.get(b, b[:10])} (exact flash-loan round trip, Morpho 0 fee):")
+    # best routes for EACH starting coin (start with A, and start with B), so both directions always show
+    both = [r for st in (a, b) for r in [r for r in rows if r[1] == st][:SHOW]]
+    for net, s, o, amt, x, y, gain_coin, gas_usd, size_usd, pct in both:
         ns, no = SYM.get(s, s[:8]), SYM.get(o, o[:8])
         go = "GO " if pct is not None and pct > MIN_NET_PCT else "   "
         if size_usd is None or gas_usd is None or pct is None or net < -1e17:
