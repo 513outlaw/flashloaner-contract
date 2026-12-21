@@ -16,7 +16,9 @@ MIN_USD = 1
 
 # Share of the net profit offered to the block builder as priority fee (0.5 = half).
 # The bot always keeps at least MIN_PCT for you, whatever this says.
-TIP_SHARE = 0.5
+# Winning Ethereum bots give builders about 90% (bot 0x5d6ed81032fe3df95109b8c782ec9c30ce4dcae7):
+# a bigger tip wins the race; 0.5 loses it. 0.85 = we keep 15% of each win.
+TIP_SHARE = 0.85
 
 # Stop sending for the rest of the day once failed-tx gas reaches this many dollars.
 LOSS_CAP_USD = 5.78
