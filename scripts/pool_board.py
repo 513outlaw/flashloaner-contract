@@ -165,12 +165,34 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
     for net, s, o, amt, x, y, gain_coin, gas_usd, size_usd, pct in rows[:SHOW]:
         ns, no = SYM.get(s, s[:8]), SYM.get(o, o[:8])
         go = "GO " if pct is not None and pct >= MIN_NET_PCT else "   "
+        if size_usd is None or gas_usd is None:
+            log(f"     start {amt / 10 ** dec[s]:g} {ns}: BUY {no} on {where(x)} -> SELL {no} on {where(y)}: "
+                f"back {gain_coin:+.8g} {ns} (no USD price for {ns}, so gas not taken off)")
+            continue
         log(f"  {go}start {amt / 10 ** dec[s]:g} {ns} (${size_usd:,.0f}): BUY {no} on {where(x)} -> SELL {no} on {where(y)}: "
             f"back {gain_coin:+.8g} {ns}, gas ${gas_usd:.2f}, net ${net:+,.2f} ({pct:+.3f}%)")
     for net, s, o, amt, x, y, gain_coin, gas_usd, size_usd, pct in rows:
         routes_w.writerow([stamp, bn, f"{na}/{nb}", SYM.get(s, s), amt / 10 ** dec[s], x.name, x.pool, "0x" + x.config.hex(),
-                           y.name, y.pool, "0x" + y.config.hex(), f"{gain_coin:.12g}", f"{gas_usd:.4f}",
-                           f"{net:.4f}", f"{pct:.5f}" if pct is not None else ""])
+                           y.name, y.pool, "0x" + y.config.hex(), f"{gain_coin:.12g}", f"{gas_usd:.4f}" if gas_usd is not None else "",
+                           f"{net:.4f}" if net > -1e17 else "", f"{pct:.5f}" if pct is not None else ""])
+
+
+def load_symbols(tokens):
+    """On-chain symbol() for tokens not in the built-in list (pairs you added yourself)."""
+    if not tokens:
+        return
+    res = g.slow_batch([("eth_call", [{"to": t, "data": "0x" + ad.SEL["symbol()"]}, "latest"]) for t in tokens])
+    for t, r in zip(tokens, res):
+        x = (r.get("result") or "0x")[2:]
+        name = None
+        try:
+            if len(x) >= 192:
+                name = ad.decode(["string"], bytes.fromhex(x))[0]
+            elif len(x) == 64:
+                name = bytes.fromhex(x).rstrip(b"\0").decode()
+        except Exception:  # noqa: BLE001
+            pass
+        SYM[t] = name or t[:10]
 
 
 def usd_from_pools(venues, dec, tag):
@@ -201,6 +223,17 @@ def usd_from_pools(venues, dec, tag):
         vs = venues.get((ad.WETH, lst)) or []
         outs = [o for o in legs([(v, lst, ad.WETH, int(PROBE[lst] * 1e18)) for v in vs], tag) if o]
         usd[lst] = max(outs) / 1e18 / PROBE[lst] * eth if outs and eth else None
+    # any other coin (pairs you added): sell 1 whole coin in its own pools against a coin we already priced
+    for (x, y), vs in venues.items():
+        for t, o in ((x, y), (y, x)):
+            if usd.get(t) or not usd.get(o) or not vs:
+                continue
+            outs = [q for q in legs([(v, t, o, 10 ** dec[t]) for v in vs], tag) if q]
+            if outs:
+                usd[t] = max(outs) / 10 ** dec[o] * usd[o]
+    for t, u in usd.items():
+        if u and t not in PROBE:
+            PROBE[t] = 100 / u  # about $100 probe for coins without a set size
     return usd
 
 
@@ -238,6 +271,7 @@ def main():
     only = [x.strip().upper() for x in (os.environ.get("PAIRS_ONLY") or "").split(",") if x.strip()]
     tokens = sorted({t for p in pairs for t in p})
     dec = g.decimals(tokens)
+    load_symbols([t for t in tokens if t not in SYM])
     log("finding every pool (first run takes a few minutes on a free node, then it is saved)")
     venues = load_cache(pairs)
     for a, b in pairs:
