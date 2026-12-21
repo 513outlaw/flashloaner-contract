@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on bandits: /root/wsteth_bot/run.sh   (dry run)   or   LIVE=1 /root/wsteth_bot/run.sh   (fires; Chainstack node only)
+# Run on bandits: /root/wsteth_bot/run.sh  (fires live; Chainstack node only, refuses public nodes)
 set -e
 cd "$(dirname "$0")"
 export RPC_URL="$(sed 's/^[A-Za-z_]*=//' /root/.rpc | tr -d '[:space:]"')"
