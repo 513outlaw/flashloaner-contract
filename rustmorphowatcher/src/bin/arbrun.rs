@@ -1720,25 +1720,51 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
             .collect();
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
         let factors = floats("REFINE_FACTORS", "0.02,0.05,0.1,0.25,0.5,2,4");
-        let more: Vec<Job> = ranked
-            .iter()
-            .take(refine_top)
-            .flat_map(|&(_, i)| {
-                let j = &jobs[i];
-                let amt = match &j.go {
-                    Go::Multi { amt, .. } | Go::Route { amt, .. } => *amt,
-                    _ => 0,
-                };
-                factors.iter().filter_map(|f| j.rescale(s, (amt as f64 * f) as u128)).collect::<Vec<_>>()
-            })
-            .collect();
+        let top: Vec<usize> = ranked.iter().take(refine_top).map(|&(_, i)| i).collect();
+        let more: Vec<Job> = top.iter().flat_map(|&i| factors.iter().filter_map(|f| jobs[i].rescale(s, (job_amt(&jobs[i]) as f64 * f) as u128)).collect::<Vec<_>>()).collect();
         if !more.is_empty() {
             let r2 = sh.rpc.batch(more.iter().map(|j| ("eth_call", json!([{"from": sh.owners[j.pair], "to": j.contract, "data": j.quote_data}, tag]))).collect())?;
             jobs.extend(more);
             resps.extend(r2);
         }
+        // Zoom in (like the winning bots): for each refined route take the size with the best net after
+        // gas, then quote it again at ZOOM_FACTORS x that size, ZOOM_ROUNDS times, each round narrower.
+        // A route sized at 0.1x and 0.25x can land on 0.17x, where the profit actually peaks.
+        let zoom = floats("ZOOM_FACTORS", "0.6,0.8,1.25,1.6");
+        let rounds = envf("ZOOM_ROUNDS", 2.0) as usize;
+        let keys: Vec<String> = top.iter().map(|&i| route_key(&jobs[i])).collect();
+        for round in 0..rounds {
+            let mut seeds: HashMap<String, (f64, usize)> = HashMap::new();
+            for (i, (j, r)) in jobs.iter().zip(&resps).enumerate() {
+                let k = route_key(j);
+                if !keys.contains(&k) {
+                    continue;
+                }
+                let Some((loan, back)) = j.decode(s, &revert_data(r).unwrap_or_default()) else { continue };
+                let gas_eth = job_gas(j) * gas_price as f64 / 1e18;
+                let net = j.value_eth(loan, back, h.btc_eth).0 - gas_eth;
+                if seeds.get(&k).map_or(true, |b| net > b.0) {
+                    seeds.insert(k, (net, i));
+                }
+            }
+            // each round halves the step: 0.6..1.6 -> 0.8..1.3 -> ...
+            let narrow = 0.5f64.powi(round as i32);
+            let more: Vec<Job> = seeds
+                .values()
+                .flat_map(|&(_, i)| {
+                    let a = job_amt(&jobs[i]) as f64;
+                    zoom.iter().filter_map(|f| jobs[i].rescale(s, (a * (1.0 + (f - 1.0) * narrow)) as u128)).collect::<Vec<_>>()
+                })
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            let r3 = sh.rpc.batch(more.iter().map(|j| ("eth_call", json!([{"from": sh.owners[j.pair], "to": j.contract, "data": j.quote_data}, tag]))).collect())?;
+            jobs.extend(more);
+            resps.extend(r3);
+        }
     }
-    let mut best: Option<(usize, u128, u128, f64, f64, f64)> = None; // job, loan, back, net, loan_eth, gas_eth
+    let mut cands: Vec<(usize, f64, f64, f64)> = Vec::new(); // job, net, loan_eth, gas_eth
     let mut closest: Option<(usize, f64, f64)> = None;
     for (i, (j, r)) in jobs.iter().zip(&resps).enumerate() {
         let d = revert_data(r).unwrap_or_default();
@@ -1758,11 +1784,14 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
         if net > 0.0 || cfg.verbose {
             log(&format!("#{bn} {:10} {:45} gross {gross:+.6} ETH gas {gas_eth:.6} net {net:+.6} ETH (${:+.2}, {pct:+.3}%)", j.pair, j.label, net * h.usd));
         }
-        if pct >= t.min_pct && net * h.usd >= t.min_usd && best.map_or(true, |b| net > b.3) {
-            best = Some((i, loan, back, net, loan_eth, gas_eth));
+        if pct >= t.min_pct && net * h.usd >= t.min_usd {
+            cands.push((i, net, loan_eth, gas_eth));
         }
     }
-    let Some((bi, _loan, _back, net, loan_eth, gas_eth)) = best else {
+    // Several arbs per block: best first, then the next best whose pools don't touch any pool already
+    // picked (and not the same route at another size), up to MAX_ARBS_PER_BLOCK.
+    let picks = pick_disjoint(&jobs, &cands, envf("MAX_ARBS_PER_BLOCK", 3.0).max(1.0) as usize);
+    if picks.is_empty() {
         if bn % 25 == 0 {
             let near = closest.map_or("no quotes answered".to_string(), |(i, pct, net)| {
                 format!("closest: {} {} net {net:+.6} ETH (${:+.2}, {pct:+.3}%)", jobs[i].pair, jobs[i].label, net * h.usd)
@@ -1780,11 +1809,13 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
             ));
         }
         return Ok(());
-    };
-    let j = &jobs[bi];
-    log(&format!("#{bn} OPPORTUNITY {} {}: net {net:+.6} ETH (${:+.2})", j.pair, j.label, net * h.usd));
+    }
+    for &(bi, net, _, _) in &picks {
+        let j = &jobs[bi];
+        log(&format!("#{bn} OPPORTUNITY {} {}: net {net:+.6} ETH (${:+.2})", j.pair, j.label, net * h.usd));
+    }
     let Some(key) = &sh.key else {
-        xcheck(sh, j, &tag, bn);
+        xcheck(sh, &jobs[picks[0].0], &tag, bn);
         return Ok(()); // dry run
     };
     let mut st = sh.send.lock().unwrap();
@@ -1797,51 +1828,129 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
         return Ok(());
     }
     let sender = addr_of(key);
-    let rule_eth = loan_eth * t.min_pct / 100.0;
-    let data = j.build_go(s, j.to_loan_units(rule_eth + gas_eth, h.btc_eth));
-    let gas = match sh.rpc.call("eth_estimateGas", json!([{"from": sender, "to": j.contract, "data": data}, tag])) {
-        Ok(g) => hex_u128(&g),
-        Err(e) => {
-            log(&format!("estimateGas reverted, skipping: {e}"));
-            return Ok(());
+    let mut nonce = hex_u128(&sh.rpc.call("eth_getTransactionCount", json!([sender, "pending"]))?);
+    let mut signed: Vec<(String, String, u128, usize)> = Vec::new(); // raw, hash, priority, job
+    for &(bi, net, loan_eth, gas_eth) in &picks {
+        let j = &jobs[bi];
+        let rule_eth = loan_eth * t.min_pct / 100.0;
+        let data = j.build_go(s, j.to_loan_units(rule_eth + gas_eth, h.btc_eth));
+        let gas = match sh.rpc.call("eth_estimateGas", json!([{"from": sender, "to": j.contract, "data": data}, tag])) {
+            Ok(g) => hex_u128(&g),
+            Err(e) => {
+                log(&format!("{} {}: estimateGas reverted, skipping: {e}", j.pair, j.label));
+                continue;
+            }
+        };
+        let gas_limit = gas * 12 / 10;
+        let real_gas_eth = (gas_limit * gas_price) as f64 / 1e18;
+        let real_net = net + gas_eth - real_gas_eth;
+        if 100.0 * real_net / loan_eth < t.min_pct {
+            log(&format!("{} {}: with real gas {gas_limit} net is {real_net:+.6} ETH, below {}%; skipping", j.pair, j.label, t.min_pct));
+            continue;
         }
-    };
-    let gas_limit = gas * 12 / 10;
-    let real_gas_eth = (gas_limit * gas_price) as f64 / 1e18;
-    let real_net = net + gas_eth - real_gas_eth;
-    if 100.0 * real_net / loan_eth < t.min_pct {
-        log(&format!("with real gas {gas_limit} net is {real_net:+.6} ETH, below {}%; skipping", t.min_pct));
+        let tip_eth = (t.tip_share * real_net).min(real_net - rule_eth).max(0.0);
+        let prio = t.prio_wei + (tip_eth * 1e18 / gas_limit as f64) as u128;
+        let minp = j.to_loan_units(rule_eth + real_gas_eth + tip_eth, h.btc_eth);
+        let data = j.build_go(s, minp);
+        let raw = sign_1559(key, sh.chain_id, nonce, prio, h.base * 2 + prio, gas_limit, &j.contract, &data);
+        let hash = format!("0x{}", hex::encode(keccak(&hex::decode(strip(&raw)).unwrap_or_default())));
+        log(&format!(
+            "{} {}: nonce {nonce} tip {tip_eth:.6} ETH = priority {:.3} gwei; we keep {:+.6} ETH (${:+.2}) minProfit {minp}",
+            j.pair,
+            j.label,
+            prio as f64 / 1e9,
+            real_net - tip_eth,
+            (real_net - tip_eth) * h.usd
+        ));
+        signed.push((raw, hash, prio, bi));
+        nonce += 1;
+    }
+    if signed.is_empty() {
         return Ok(());
     }
-    let tip_eth = (t.tip_share * real_net).min(real_net - rule_eth).max(0.0);
-    let prio = t.prio_wei + (tip_eth * 1e18 / gas_limit as f64) as u128;
-    let minp = j.to_loan_units(rule_eth + real_gas_eth + tip_eth, h.btc_eth);
-    let data = j.build_go(s, minp);
-    let nonce = hex_u128(&sh.rpc.call("eth_getTransactionCount", json!([sender, "pending"]))?);
-    let raw = sign_1559(key, sh.chain_id, nonce, prio, h.base * 2 + prio, gas_limit, &j.contract, &data);
-    log(&format!("tip {tip_eth:.6} ETH = priority {:.3} gwei; we keep {:+.6} ETH (${:+.2})", prio as f64 / 1e9, real_net - tip_eth, (real_net - tip_eth) * h.usd));
-    // BLOCK_SEND: bundle (default) = private bundle [our go()] to every builder in BUILDER_URLS
-    // (Flashbots, beaver, Titan, rsync) for the next 2 blocks; a bundle that would revert is simply
-    // not included, so it costs nothing. protect = Flashbots Protect (SEND_RPC_URL). both = both.
+    // BLOCK_SEND: bundle (default) = private bundles to every builder in BUILDER_URLS (Flashbots, beaver,
+    // Titan, rsync) for the next 2 blocks: [arb1], [arb1, arb2], [arb1, arb2, arb3]. They share nonces, so
+    // a builder can land only one of them; it takes the biggest that doesn't revert. A bundle that would
+    // revert is simply not included, so a miss costs nothing. protect = Flashbots Protect, arb1 only.
     let how = env::var("BLOCK_SEND").unwrap_or_else(|_| "bundle".into()).to_lowercase();
-    let hash = format!("0x{}", hex::encode(keccak(&hex::decode(strip(&raw)).unwrap_or_default())));
     if how == "bundle" || how == "both" {
         for blk in [bn + 1, bn + 2] {
-            let res = send_bundle(sh, &[raw.clone()], blk);
-            log(&format!("bundle for block {blk}: {}", res.iter().map(|(u, r)| format!("{}: {}", u.trim_start_matches("https://"), r)).collect::<Vec<_>>().join("; ")));
+            for n in 1..=signed.len() {
+                let txs: Vec<String> = signed[..n].iter().map(|x| x.0.clone()).collect();
+                let res = send_bundle(sh, &txs, blk);
+                log(&format!("bundle of {n} for block {blk}: {}", res.iter().map(|(u, r)| format!("{}: {}", u.trim_start_matches("https://"), r)).collect::<Vec<_>>().join("; ")));
+            }
         }
     }
     if how == "protect" || how == "both" {
-        let r = sh.rpc.call_at(&cfg.send_rpc, "eth_sendRawTransaction", json!([raw]))?;
+        let r = sh.rpc.call_at(&cfg.send_rpc, "eth_sendRawTransaction", json!([signed[0].0.clone()]))?;
         log(&format!("protect: {}", r.as_str().unwrap_or("")));
     }
-    log(&format!("SENT {hash} go() on {} minProfit {minp} via {how}", j.contract));
-    xcheck(sh, j, &tag, bn); // after the send, so it never slows it down
+    for (_, hash, _, bi) in &signed {
+        log(&format!("SENT {hash} go() on {} ({} {}) via {how}", jobs[*bi].contract, jobs[*bi].pair, jobs[*bi].label));
+    }
+    xcheck(sh, &jobs[signed[0].3], &tag, bn); // after the send, so it never slows it down
     // a bundle that misses its 2 blocks is gone: stop waiting for it after 3 blocks
-    // (the receipt check drops a tx once bn - at > PENDING_BLOCKS)
+    // (the receipt check drops a tx once bn - at > PENDING_BLOCKS). Arb 1's receipt is tracked; the
+    // others share its bundle, so they land or miss with it.
     let at = if how == "bundle" { bn.saturating_sub(cfg.pending_blocks.saturating_sub(3)) } else { bn };
-    st.2 = Some((hash, h.base + prio, h.usd, at));
+    st.2 = Some((signed[0].1.clone(), h.base + signed[0].2, h.usd, at));
     Ok(())
+}
+
+/// Loan size of a MultiTokenArb trade (0 for the single-pair contracts)
+fn job_amt(j: &Job) -> u128 {
+    match &j.go {
+        Go::Multi { amt, .. } | Go::Route { amt, .. } => *amt,
+        _ => 0,
+    }
+}
+
+fn venue_key(v: &Venue) -> String {
+    format!("{}:{}:{}", v.dex, v.pool, v.config)
+}
+
+/// Every pool a trade touches
+fn job_pools(j: &Job) -> Vec<String> {
+    match &j.go {
+        Go::Multi { x, y, .. } => vec![venue_key(x), venue_key(y)],
+        Go::Route { legs, .. } => legs.iter().map(|l| venue_key(&l.0)).collect(),
+        Go::V3 { a, b, .. } => vec![a.clone(), b.clone()],
+        Go::Go3 { .. } => vec![format!("go3:{}", j.contract)],
+    }
+}
+
+/// The same trade at any size: contract + loan token + pools in order
+fn route_key(j: &Job) -> String {
+    let loan = match &j.go {
+        Go::Multi { loan, .. } | Go::Route { loan, .. } => loan.clone(),
+        _ => String::new(),
+    };
+    format!("{}|{}|{}|{}", j.contract, j.pair, loan, job_pools(j).join(">"))
+}
+
+/// Best net first; then each next trade that shares no pool with a trade already picked (and is not the
+/// same route at another size), up to `max`.
+fn pick_disjoint(jobs: &[Job], cands: &[(usize, f64, f64, f64)], max: usize) -> Vec<(usize, f64, f64, f64)> {
+    let mut sorted: Vec<&(usize, f64, f64, f64)> = cands.iter().collect();
+    sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut used: HashSet<String> = HashSet::new();
+    let mut routes: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for c in sorted {
+        if out.len() >= max {
+            break;
+        }
+        let j = &jobs[c.0];
+        let pools = job_pools(j);
+        if pools.iter().any(|p| used.contains(p)) || routes.contains(&route_key(j)) {
+            continue;
+        }
+        used.extend(pools);
+        routes.insert(route_key(j));
+        out.push(*c);
+    }
+    out
 }
 
 /// Profit sweep (live only): MultiTokenArb pays profits to the owner (hot) wallet. Every SWEEP_EVERY_BLOCKS
@@ -2437,6 +2546,49 @@ mod tests {
         let only: HashSet<usize> = [1].into_iter().collect();
         let e = expand_only(&m, &only);
         assert_eq!(e, [0, 1, 2, 3].into_iter().collect());
+    }
+    #[test]
+    fn disjoint_picks_skip_shared_pools_and_same_route() {
+        let m = fake_multi();
+        let s = sels();
+        let mut prices = HashMap::new();
+        prices.insert(WETH.to_string(), 1e-18);
+        prices.insert(USDC.to_string(), 1.0 / 3000.0 * 1e-6);
+        prices.insert(USDT.to_string(), 1.0 / 3000.0 * 1e-6);
+        prices.insert(EURC.to_string(), 1.15 / 3000.0 * 1e-6);
+        let probes = multi_probes(&m, &s, &prices, &[1.0], None);
+        let revs: Vec<String> = probes
+            .iter()
+            .map(|p| {
+                let fair = (p.amt as f64 * prices[&p.loan] / prices[&p.other]) as i128;
+                let got = if p.loan == WETH && p.other == USDC && p.vi == 1 { fair * 101 / 100 } else { fair };
+                format!("0x{}{}{}{}{}{}{}{}", s.e_mquote, w(0x40), w(0xa0), w(2), wa(&p.loan), wa(&p.other), w(2), "f".repeat(64)) + &w(got as u128)
+            })
+            .collect();
+        let mut jobs = multi_triangles(&m, "0x00000000000000000000000000000000000a4b1e", &s, &probes, &revs, 0.3);
+        // all 12 loops use pool "bb": only one may be picked
+        let n = jobs.len();
+        let cands: Vec<(usize, f64, f64, f64)> = (0..n).map(|i| (i, 0.01 + i as f64 * 1e-4, 1.0, 0.0)).collect();
+        let p = pick_disjoint(&jobs, &cands, 3);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].0, n - 1); // the best net
+        // same route at another size counts once
+        let half = jobs[0].rescale(&s, job_amt(&jobs[0]) / 2).unwrap();
+        assert_eq!(route_key(&half), route_key(&jobs[0]));
+        // a trade on other pools is picked alongside
+        let other = Venue { name: "zz".into(), dex: 3, pool: format!("0x{:0>40}", 99), config: w(0), native: false };
+        let mut j2 = jobs[0].clone();
+        if let Go::Route { legs, .. } = &mut j2.go {
+            for l in legs.iter_mut() {
+                l.0 = other.clone();
+            }
+        }
+        jobs.push(j2);
+        let mut cands = cands;
+        cands.push((n, 0.005, 1.0, 0.0));
+        let p = pick_disjoint(&jobs, &cands, 3);
+        assert_eq!(p.iter().map(|c| c.0).collect::<Vec<_>>(), vec![n - 1, n]);
+        assert_eq!(pick_disjoint(&jobs, &cands, 1).len(), 1);
     }
     #[test]
     fn triangle_jobs_from_stage1_rates() {
