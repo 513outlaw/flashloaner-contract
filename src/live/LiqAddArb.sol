@@ -12,8 +12,8 @@ pragma solidity 0.8.26;
 /// TEST, not deployed. Deploying and sending need Jason's OK.
 
 interface IERC20 {
-    function transfer(address, uint256) external returns (bool);
-    function approve(address, uint256) external returns (bool);
+    function transfer(address, uint256) external;   // no bool: USDT returns nothing; checked in _tok()
+    function approve(address, uint256) external;
     function balanceOf(address) external view returns (uint256);
 }
 
@@ -97,10 +97,10 @@ contract LiqAddArb {
         (uint8 stage, P memory p) = abi.decode(data, (uint8, P));
         if (stage == 1) {
             MORPHO.flashLoan(t1, p.borrow1, abi.encode(uint8(2), p));
-            IERC20(t0).approve(address(MORPHO), assets); // Morpho pulls token0 back after this returns
+            _tok(t0, abi.encodeCall(IERC20.approve, (address(MORPHO), assets))); // Morpho pulls token0 back after this returns
         } else {
             _trade(p);
-            IERC20(t1).approve(address(MORPHO), assets);
+            _tok(t1, abi.encodeCall(IERC20.approve, (address(MORPHO), assets)));
         }
     }
 
@@ -148,8 +148,8 @@ contract LiqAddArb {
         int256 profit = p.profitIn1 ? d1 : d0;
         if (quoting) revert Result(profit, d0, d1, lp0, lp1);
         if (profit < int256(p.minProfit) || d0 < 0 || d1 < 0) revert NoProfit(profit);
-        if (d0 > 0) IERC20(t0).transfer(treasury, uint256(d0));
-        if (d1 > 0) IERC20(t1).transfer(treasury, uint256(d1));
+        if (d0 > 0) _tok(t0, abi.encodeCall(IERC20.transfer, (treasury, uint256(d0))));
+        if (d1 > 0) _tok(t1, abi.encodeCall(IERC20.transfer, (treasury, uint256(d1))));
         activePool = address(0);
     }
 
@@ -164,13 +164,19 @@ contract LiqAddArb {
 
     function uniswapV3MintCallback(uint256 a0, uint256 a1, bytes calldata) external {
         if (msg.sender != activePool) revert BadCaller();
-        if (a0 > 0) IERC20(t0).transfer(msg.sender, a0);
-        if (a1 > 0) IERC20(t1).transfer(msg.sender, a1);
+        if (a0 > 0) _tok(t0, abi.encodeCall(IERC20.transfer, (msg.sender, a0)));
+        if (a1 > 0) _tok(t1, abi.encodeCall(IERC20.transfer, (msg.sender, a1)));
     }
 
     function uniswapV3SwapCallback(int256 d0, int256 d1, bytes calldata) external {
         if (msg.sender != activePool) revert BadCaller();
-        if (d0 > 0) IERC20(t0).transfer(msg.sender, uint256(d0));
-        if (d1 > 0) IERC20(t1).transfer(msg.sender, uint256(d1));
+        if (d0 > 0) _tok(t0, abi.encodeCall(IERC20.transfer, (msg.sender, uint256(d0))));
+        if (d1 > 0) _tok(t1, abi.encodeCall(IERC20.transfer, (msg.sender, uint256(d1))));
+    }
+
+    /// token call that works for USDT-style tokens (no return value) and normal ones (return true)
+    function _tok(address t, bytes memory data) internal {
+        (bool ok, bytes memory r) = t.call(data);
+        require(ok && (r.length == 0 || abi.decode(r, (bool))), "TOKEN");
     }
 }
