@@ -130,17 +130,37 @@ def multicall_multi(calls):
     return res
 
 
+def get_logs(address, topic, start, end, label):
+    """eth_getLogs over [start, end) in adaptive chunks: halve the range on an error (public nodes reject
+    big ranges with 403/429), retry with backoff, skip a chunk that still fails. One summary line."""
+    out, step, b, skipped, errs = [], 2000, start, 0, 0
+    while b < end:
+        hi = min(end, b + step) - 1
+        for attempt in range(3):
+            try:
+                out += rpc("eth_getLogs", [{"address": address, "topics": [topic],
+                                            "fromBlock": hex(b), "toBlock": hex(hi)}])
+                b, step = hi + 1, min(step * 2, 2000)
+                break
+            except Exception:
+                errs += 1
+                if step > 250:
+                    step //= 2                      # smaller range, try again at once
+                    hi = min(end, b + step) - 1
+                else:
+                    time.sleep(0.5 * 2 ** attempt)  # smallest range: back off
+        else:
+            skipped += hi - b + 1                   # gave up on this chunk, move on
+            b = hi + 1
+    if errs or skipped:
+        print(f"{label}: logs {start}-{end}: {errs} node errors, {skipped} blocks skipped, {len(out)} logs read")
+    return out
+
+
 def load_borrowers_range(start, head):
-    users, step = set(), 5000
-    for b in range(start, head, step):
-        try:
-            logs = rpc("eth_getLogs", [{"address": POOL, "topics": [BORROW_TOPIC],
-                                        "fromBlock": hex(b), "toBlock": hex(min(head, b + step - 1))}])
-        except Exception as e:
-            print("logs err", b, e)
-            continue
-        for lg in logs:
-            users.add("0x" + lg["topics"][2][-40:])
+    users = set()
+    for lg in get_logs(POOL, BORROW_TOPIC, start, head, "aave"):
+        users.add("0x" + lg["topics"][2][-40:])
     return users
 
 
@@ -329,23 +349,16 @@ def usd_price(t):
 
 def morpho_load(start, head):
     """Add every (market, borrower) from Borrow logs in [start, head). Returns number of new borrowers."""
-    new, step = 0, 5000
-    for b in range(start, head, step):
-        try:
-            logs = rpc("eth_getLogs", [{"address": MORPHO, "topics": [M_BORROW_TOPIC],
-                                        "fromBlock": hex(b), "toBlock": hex(min(head, b + step - 1))}])
-        except Exception as e:
-            print("morpho logs err", b, e)
-            continue
-        for lg in logs:
-            mid, user = lg["topics"][1], "0x" + lg["topics"][2][-40:]
-            m = _mkt.get(mid)
-            if m is None:
-                W = words(call(MORPHO, "0x2c3c9157" + mid[2:]))
-                m = _mkt[mid] = {"params": tuple("0x" + format(x, "040x") for x in W[:4]) + (W[4],), "users": set()}
-            if user not in m["users"]:
-                m["users"].add(user)
-                new += 1
+    new = 0
+    for lg in get_logs(MORPHO, M_BORROW_TOPIC, start, head, "morpho"):
+        mid, user = lg["topics"][1], "0x" + lg["topics"][2][-40:]
+        m = _mkt.get(mid)
+        if m is None:
+            W = words(call(MORPHO, "0x2c3c9157" + mid[2:]))
+            m = _mkt[mid] = {"params": tuple("0x" + format(x, "040x") for x in W[:4]) + (W[4],), "users": set()}
+        if user not in m["users"]:
+            m["users"].add(user)
+            new += 1
     return new
 
 
