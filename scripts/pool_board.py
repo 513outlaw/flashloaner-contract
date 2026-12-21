@@ -128,6 +128,28 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
             "go_usd": 0.0, "best": None, "best_txt": "no route (fewer than 2 pools with a quote)"}
     if len(live) < 2:
         return summ
+    # 1b. the plain arb: the pool with the LOWEST price to buy and the pool with the HIGHEST price to sell
+    lo = min((r for r in priced if r[1] and r[2]), key=lambda r: r[1])
+    hi = max((r for r in priced if r[1] and r[2] and r[0] is not lo[0]), key=lambda r: r[2])
+    gap = hi[2] - lo[1]
+    log(f"  >> LOWEST to buy: {where(lo[0])} {lo[1]:,.8g} {nb} | HIGHEST to sell: {where(hi[0])} {hi[2]:,.8g} {nb} | "
+        f"gap {gap:+,.6g} {nb} per 1 {na} [on-chain quotes, block {bn:,}]")
+    cap_b = int(MAX_ETH * usd[ad.WETH] / usd[b] * 10 ** db) if usd.get(ad.WETH) and usd.get(b) else None
+    amts = sorted({min(int(pb * m), cap_b) if cap_b else int(pb * m) for m in SIZES})
+    res = round_trips([(b, a, amt, lo[0], hi[0]) for amt in amts], tag)
+    gas_usd0 = GAS_UNITS * g.GAS_PRICE[0] / 1e18 * usd[ad.WETH] if usd.get(ad.WETH) else None
+    best_ln = None
+    for amt, gain in zip(amts, res):
+        if gain is None or not usd.get(b) or gas_usd0 is None:
+            continue
+        net = gain / 10 ** db * usd[b] - gas_usd0
+        if best_ln is None or net > best_ln[0]:
+            best_ln = (net, amt, gain)
+    if best_ln:
+        net, amt, gain = best_ln
+        go = "GO " if net > 0 and 100 * net / (amt / 10 ** db * usd[b]) > MIN_NET_PCT else "   "
+        log(f"  {go}>> borrow {amt / 10 ** db:g} {nb}, BUY {na} on the lowest, SELL on the highest, repay: "
+            f"back {gain / 10 ** db:+.8g} {nb}, gas ${gas_usd0:.2f}, net ${net:+,.2f} (best size of {len(amts)} tried)")
     # 2. every pool vs every other pool, both starting coins, every size
     cands = []
     for start, other, probe, ds, do in ((a, b, pa, da, db), (b, a, pb, db, da)):
