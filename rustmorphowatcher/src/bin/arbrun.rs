@@ -686,13 +686,15 @@ impl RouteSrc {
         log(&format!("routes: {} learned routes from {f}", self.routes.len()));
     }
 }
+/// Highest dex id the deployed contract has a leg for (7 = Maverick V2, 8 = PropAMM/Goliath).
+const MAX_DEX: u64 = 8;
 fn parse_route(e: &Value) -> Option<Route> {
     let loan = e["loan"].as_str()?.to_lowercase();
     let amt: u128 = e["seen_amount"].as_str()?.parse().ok()?;
     let mut legs = Vec::new();
     for l in e["legs"].as_array()? {
         let dex = l["dex"].as_u64()?;
-        if dex > 6 {
+        if dex > MAX_DEX {
             return None;
         }
         let v = Venue {
@@ -721,7 +723,7 @@ fn find_multi(rpc: &Rpc, s: &Sels) -> Result<Multi, String> {
             for e in &list {
                 let (a, b) = (e["a"].as_str().unwrap_or("").to_lowercase(), e["b"].as_str().unwrap_or("").to_lowercase());
                 let dex = e["dex"].as_u64().unwrap_or(99);
-                if a.len() != 42 || b.len() != 42 || dex > 6 {
+                if a.len() != 42 || b.len() != 42 || dex > MAX_DEX {
                     log(&format!("Multi: skipped bad pool entry {e}"));
                     continue;
                 }
