@@ -31,7 +31,8 @@ LIVE = os.environ.get("LIVE") == "1"
 MIN_PROFIT = float(os.environ.get("MIN_PROFIT_USD", "5"))
 MIN_DEBT = float(os.environ.get("MIN_DEBT_USD", "50"))
 TIP_SHARE = float(os.environ.get("TIP_SHARE", "0.5"))
-MAX_PRIO = int(float(os.environ.get("MAX_PRIO_GWEI", "200")) * 1e9)
+MIN_PRIO = 10 ** 9
+MAX_PRIO = max(MIN_PRIO, int(float(os.environ.get("MAX_PRIO_GWEI", "200")) * 1e9))
 LOOKBACK = int(os.environ.get("LOOKBACK", "200000"))
 BUILDERS = [s.strip() for s in os.environ.get(
     "BUILDER_URLS",
@@ -224,7 +225,7 @@ def send_private(raw_tx, block):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_sendBundle",
                            "params": [{"txs": [raw_tx], "blockNumber": hex(tgt)}]})
         h = "0x" + keccak(text=body).hex().replace("0x", "")
-        sig = acct.address + ":" + Account.sign_message(encode_defunct(text=h), key).signature.hex()
+        sig = acct.address + ":0x" + Account.sign_message(encode_defunct(text=h), key).signature.hex().replace("0x", "")
         for url in BUILDERS:
             try:
                 req = urllib.request.Request(url, body.encode(), {
@@ -239,7 +240,8 @@ def build_raw(route_args, gas, base, prio):
     key = os.environ.get("PRIVATE_KEY") or open(os.environ["PRIVATE_KEY_FILE"]).read().strip()
     acct = Account.from_key(key)
     nonce = int(rpc("eth_getTransactionCount", [acct.address, "pending"]), 16)
-    tx = {"type": 2, "chainId": 1, "to": LIQ_CS, "data": route_args, "gas": gas, "nonce": nonce,
+    from eth_utils import to_checksum_address
+    tx = {"type": 2, "chainId": 1, "to": to_checksum_address(LIQ_CS), "data": route_args, "gas": gas, "nonce": nonce,
           "value": 0, "maxPriorityFeePerGas": prio, "maxFeePerGas": base * 2 + prio}
     return "0x" + Account.sign_transaction(tx, key).raw_transaction.hex().replace("0x", "")
 
@@ -291,30 +293,33 @@ def handle(u, hf, debt_usd, b):
     if not p or not LIQ:
         return
     c, d, amt, _ = p
+    pxd, ethpx, base = price(d), price(WETH), gas_prices()
     best = None
+    gas0 = None
     for route in pools_for(c, d):
         for src in (0, 1):
             q = quote(SELECTORS["quote"], c, d, u, amt, route, src)
-            if q and (best is None or q[0] > best[0][0]):
-                best = (q, route, src)
+            if not q:
+                continue
+            gross = q[0] / 10 ** decimals(d) * pxd
+            if gas0 is None:  # one real gas estimate, then add per-route extras
+                try:
+                    gas0 = int(int(rpc("eth_estimateGas", [{"from": os.environ.get("OWNER", ZERO), "to": LIQ,
+                               "data": job_hex(SELECTORS["go"], c, d, u, amt, route, src)}]), 16) * 1.2)
+                    gas0 -= (110_000 if route[1] != ZERO else 0) + (60_000 if src else 0)
+                except Exception:
+                    gas0 = GAS_GUESS
+            gas = gas0 + (110_000 if route[1] != ZERO else 0) + (60_000 if src else 0)
+            prio = max(MIN_PRIO, min(MAX_PRIO, int(max(gross, 0) / ethpx * 1e18 * TIP_SHARE / gas)))
+            net = gross - gas * (base + prio) / 1e18 * ethpx
+            if best is None or net > best[0]:
+                best = (net, gross, q, route, src, gas, prio)
     if not best:
         print("   no route quoted")
         return
-    (prof, got, out), route, src = best
-    pxd = price(d)
-    gross = prof / 10 ** decimals(d) * pxd
-    ethpx = price(WETH)
-    base = gas_prices()
-    try:
-        gas = int(int(rpc("eth_estimateGas", [{"from": os.environ.get("OWNER", ZERO), "to": LIQ,
-                    "data": job_hex(SELECTORS["go"], c, d, u, amt, route, src)}]), 16) * 1.2)
-    except Exception:
-        gas = GAS_GUESS
-    prio = min(MAX_PRIO, int(gross / ethpx * 1e18 * TIP_SHARE / gas)) if gross > 0 else 0
-    gas_usd = gas * (base + prio) / 1e18 * ethpx
-    net = gross - gas_usd
+    net, gross, (prof, got, out), route, src, gas, prio = best
     print(f"   best route {route} source {'Aave' if src else 'Morpho'}: gross ${gross:,.2f} "
-          f"gas+tip ${gas_usd:,.2f} NET ${net:,.2f} (collateral {got}, base {base/1e9:.2f} gwei, "
+          f"NET ${net:,.2f} after gas+tip (collateral {got}, base {base/1e9:.2f} gwei, "
           f"tip {prio/1e9:.2f} gwei)")
     if net < MIN_PROFIT:
         return
@@ -322,7 +327,7 @@ def handle(u, hf, debt_usd, b):
         print("   DRY RUN: would send go() as a private bundle")
         return
     minp = int(prof * 0.8)
-    raw = build_raw(job_hex(SELECTORS["go"], c, d, u, amt, route, src, minp), gas, base, max(prio, 10 ** 9))
+    raw = build_raw(job_hex(SELECTORS["go"], c, d, u, amt, route, src, minp), gas, base, prio)
     send_private(raw, b)
 
 
