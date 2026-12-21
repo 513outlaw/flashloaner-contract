@@ -1906,15 +1906,18 @@ fn job_amt(j: &Job) -> u128 {
     }
 }
 
-fn venue_key(v: &Venue) -> String {
-    format!("{}:{}:{}", v.dex, v.pool, v.config)
+/// A pool's identity. Uni V4 (pool = hooks) and Ekubo (pool unused) only tell pools apart by their
+/// token pair, so the pair (sorted) and the native-ETH flag are always part of the key.
+fn venue_key(v: &Venue, t0: &str, t1: &str) -> String {
+    let (a, b) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    format!("{}:{}:{}:{}:{}:{}", v.dex, v.pool, v.config, v.native, a, b)
 }
 
 /// Every pool a trade touches
 fn job_pools(j: &Job) -> Vec<String> {
     match &j.go {
-        Go::Multi { x, y, .. } => vec![venue_key(x), venue_key(y)],
-        Go::Route { legs, .. } => legs.iter().map(|l| venue_key(&l.0)).collect(),
+        Go::Multi { loan, other, x, y, .. } => vec![venue_key(x, loan, other), venue_key(y, other, loan)],
+        Go::Route { legs, .. } => legs.iter().map(|l| venue_key(&l.0, &l.1, &l.2)).collect(),
         Go::V3 { a, b, .. } => vec![a.clone(), b.clone()],
         Go::Go3 { .. } => vec![format!("go3:{}", j.contract)],
     }
@@ -2589,6 +2592,10 @@ mod tests {
         let p = pick_disjoint(&jobs, &cands, 3);
         assert_eq!(p.iter().map(|c| c.0).collect::<Vec<_>>(), vec![n - 1, n]);
         assert_eq!(pick_disjoint(&jobs, &cands, 1).len(), 1);
+        // V4/Ekubo: same hooks + config, different token pair = different pools
+        let v4 = Venue { name: "v4".into(), dex: 1, pool: format!("0x{:0>40}", 0), config: w(5), native: false };
+        assert_ne!(venue_key(&v4, WETH, USDC), venue_key(&v4, WETH, USDT));
+        assert_eq!(venue_key(&v4, WETH, USDC), venue_key(&v4, USDC, WETH));
     }
     #[test]
     fn triangle_jobs_from_stage1_rates() {
