@@ -31,7 +31,7 @@ mw, log = g.mw, g.log
 SIZES = [float(x) for x in (os.environ.get("SIZES") or "1,5,20,100,400").split(",") if x.strip()]
 TOP_EXACT = int(os.environ.get("TOP_EXACT") or 5)
 SHOW = int(os.environ.get("SHOW") or 5)
-MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0.3)
+MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0)
 LOOP = float(os.environ.get("LOOP_SECONDS") or 0)
 GAS_UNITS = 21_000 + 2 * 150_000 + 60_000  # flash loan + two swaps, typical
 SYM = {ad.WETH: "ETH", ad.USDC: "USDC", ad.USDT: "USDT", ad.WBTC: "WBTC", ad.CBBTC: "cbBTC", ad.USDG: "USDG",
@@ -164,7 +164,7 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
     log(f"  best of {len(cands)} pool-vs-pool routes (exact flash-loan round trip, Morpho 0 fee):")
     for net, s, o, amt, x, y, gain_coin, gas_usd, size_usd, pct in rows[:SHOW]:
         ns, no = SYM.get(s, s[:8]), SYM.get(o, o[:8])
-        go = "GO " if pct is not None and pct >= MIN_NET_PCT else "   "
+        go = "GO " if pct is not None and pct > MIN_NET_PCT else "   "
         if size_usd is None or gas_usd is None:
             log(f"     start {amt / 10 ** dec[s]:g} {ns}: BUY {no} on {where(x)} -> SELL {no} on {where(y)}: "
                 f"back {gain_coin:+.8g} {ns} (no USD price for {ns}, so gas not taken off)")
