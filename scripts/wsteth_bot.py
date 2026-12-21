@@ -115,8 +115,13 @@ def eth_usd():
         p = find(d)
         if p: return p, "DexPaprika WETH token price_usd"
     except Exception as e: pass
-    r = rpc("eth_call", [{"to": CHAINLINK, "data": "0xfeaf968c"}, "latest"])
-    return int(r[2 + 64:2 + 128], 16) / 1e8, f"Chainlink {CHAINLINK} latestRoundData (DexPaprika failed)"
+    try:
+        r = rpc("eth_call", [{"to": CHAINLINK, "data": "0xfeaf968c"}, "latest"])
+        return int(r[2 + 64:2 + 128], 16) / 1e8, f"Chainlink {CHAINLINK} latestRoundData (DexPaprika failed)"
+    except Exception: pass
+    pool = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"  # Uniswap V3 USDC/WETH 0.05%, token0 USDC, token1 WETH
+    sq = int(rpc("eth_call", [{"to": pool, "data": "0x3850c7bd"}, "latest"])[2:66], 16)
+    return (1 << 192) / (sq * sq) * 1e12, f"Uniswap V3 pool {pool} slot0 (DexPaprika and Chainlink failed)"
 
 def load_key():
     if os.environ.get("PRIVATE_KEY"): return os.environ["PRIVATE_KEY"].strip()
@@ -189,6 +194,7 @@ def main():
             log(f"tx {'0x' + signed.hash.hex().removeprefix('0x')} block {n} bundle {send_bundle(acct, raw, n)}")
         except KeyboardInterrupt: raise
         except Exception as e:
-            log(f"error {type(e).__name__}: {str(e)[:120].replace(RPC, '<rpc>')}"); time.sleep(1)
+            import traceback
+            log(f"error {type(e).__name__}: {str(e)[:120].replace(RPC, '<rpc>')} at line {traceback.extract_tb(e.__traceback__)[-1].lineno}"); time.sleep(1)
 
 if __name__ == "__main__": main()
