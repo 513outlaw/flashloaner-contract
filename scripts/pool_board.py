@@ -35,7 +35,12 @@ MIN_NET_PCT = float(os.environ.get("MIN_NET_PCT") or 0)
 LOOP = float(os.environ.get("LOOP_SECONDS") or 0)
 GAS_UNITS = 21_000 + 2 * 150_000 + 60_000  # flash loan + two swaps, typical
 SYM = {ad.WETH: "ETH", ad.USDC: "USDC", ad.USDT: "USDT", ad.WBTC: "WBTC", ad.CBBTC: "cbBTC", ad.USDG: "USDG",
-       ad.WSTETH: "wstETH", ad.WEETH: "weETH"}
+       ad.WSTETH: "wstETH", ad.WEETH: "weETH",
+       # common coins people add on the server (names here so a failed symbol() call never shows an address)
+       "0x6b175474e89094c44da98b954eedeac495271d0f": "DAI", "0x1abaea1f7c830bd89acc67ec4af516284b1bc33c": "EURC",
+       "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984": "UNI", "0xd533a949740bb3306d119cc777fa900ba034cd52": "CRV",
+       "0x18084fba666a33d37592fa2633fd49a74dd93a88": "tBTC", "0xbe9895146f7af43049ca1c1ae358b0541ea49704": "cbETH",
+       "0xdac17f958d2ee523a2206206994597c13d831ec7": "USDT", "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": "USDC"}
 # Probe size per coin (whole coins): small enough for thin pools, big enough to be real.
 PROBE = {ad.WETH: 0.05, ad.WSTETH: 0.05, ad.WEETH: 0.05, ad.WBTC: 0.002, ad.CBBTC: 0.002,
          ad.USDC: 100, ad.USDT: 100, ad.USDG: 100}
@@ -165,7 +170,7 @@ def scan_pair(a, b, vs, dec, tag, bn, usd, dp, pools_w, routes_w, stamp):
     for net, s, o, amt, x, y, gain_coin, gas_usd, size_usd, pct in rows[:SHOW]:
         ns, no = SYM.get(s, s[:8]), SYM.get(o, o[:8])
         go = "GO " if pct is not None and pct > MIN_NET_PCT else "   "
-        if size_usd is None or gas_usd is None:
+        if size_usd is None or gas_usd is None or pct is None or net < -1e17:
             log(f"     start {amt / 10 ** dec[s]:g} {ns}: BUY {no} on {where(x)} -> SELL {no} on {where(y)}: "
                 f"back {gain_coin:+.8g} {ns} (no USD price for {ns}, so gas not taken off)")
             continue
@@ -251,7 +256,7 @@ def load_cache(pairs):
         k = tuple(p["pair"])
         out.setdefault(k, []).append(ad.Venue(p["exchange"], p["dex"], p["pool"], k[0], k[1],
                                               bytes.fromhex(p["config"][2:]), p["native"]))
-    out = {k: v for k, v in out.items() if k in pairs}
+    out = {k: list({(v.pool.lower(), v.config): v for v in vs}.values()) for k, vs in out.items() if k in pairs}
     if out:
         log(f"using pools saved in {CACHE} ({sum(len(v) for v in out.values())} pools)")
     return out
@@ -287,7 +292,10 @@ def main():
                 log(f"pool search {SYM.get(a)}/{SYM.get(b)} failed ({str(e)[:60]}), waiting and retrying")
                 g.next_node()
                 time.sleep(10)
-        venues[(a, b)] = vs or []
+        uniq = {}
+        for v in vs or []:  # a 3-coin Curve pool can be found twice: keep one line per pool
+            uniq.setdefault((v.pool.lower(), v.config), v)
+        venues[(a, b)] = list(uniq.values())
         log(f"  {SYM.get(a)}/{SYM.get(b)}: {len(venues[(a, b)])} pools")
         save_cache(venues)
     log("pools found: " + ", ".join(f"{SYM.get(a)}/{SYM.get(b)} {len(v)}" for (a, b), v in venues.items()))
