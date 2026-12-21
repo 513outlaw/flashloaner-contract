@@ -3,9 +3,9 @@ pragma solidity 0.8.26;
 
 /// Jason's idea (Dec 21): one transaction that
 ///   1. flash-borrows BOTH coins of a Uniswap V3-style pair from Morpho (0 fee),
-///   2. adds that money as liquidity to pool A in a narrow band around the price,
+///   2. adds that money as liquidity to pool A and/or pool B, each in a narrow band around its price,
 ///   3. buys in pool A, sells in pool B,
-///   4. pulls the liquidity out of pool A,
+///   4. pulls the liquidity (and the fees it earned) out of both pools,
 ///   5. squares up any coin it is short (exact-output swap in pool B),
 ///   6. repays both loans and keeps the profit, or reverts if profit < minProfit.
 /// quote() runs the same steps and always reverts with Result(...) so it can be priced with eth_call.
@@ -46,7 +46,8 @@ contract LiqAddArb {
         address poolB;      // pool for the second swap (and the square-up)
         bool buy1;          // true: spend token0 in A to buy token1; false: the reverse
         uint256 amountIn;   // size of the first swap, in the coin spent
-        uint256 liqMult;    // liquidity added = liqMult x pool A's current in-range liquidity (0 = none)
+        uint256 liqPctA;    // liquidity added in A = liqPctA % of pool A's current in-range liquidity (0 = none)
+        uint256 liqPctB;    // liquidity added in B = liqPctB % of pool B's current in-range liquidity (0 = none)
         int24 width;        // band = +-width tick spacings around the price
         uint256 borrow0;    // token0 flash-borrowed (must cover amountIn if buy1 and the mint)
         uint256 borrow1;    // token1 flash-borrowed
@@ -112,13 +113,11 @@ contract LiqAddArb {
         uint128 L;
         uint256 lp0;
         uint256 lp1;
-        // 1. add liquidity in A
-        if (p.liqMult > 0) {
-            (lo, hi) = _band(p.poolA, p.width);
-            L = uint128(uint256(IV3Pool(p.poolA).liquidity()) * p.liqMult);
-            activePool = p.poolA;
-            (lp0, lp1) = IV3Pool(p.poolA).mint(address(this), lo, hi, L, "");
-        }
+        // 1. add liquidity in A and in B (each pool gets its own band around its own price)
+        (lo, hi, L, lp0, lp1) = _add(p.poolA, p.width, p.liqPctA);
+        (int24 loB, int24 hiB, uint128 LB, uint256 b0, uint256 b1) = _add(p.poolB, p.width, p.liqPctB);
+        lp0 += b0;
+        lp1 += b1;
         // 2. buy in A
         activePool = p.poolA;
         (int256 a0, int256 a1) = IV3Pool(p.poolA).swap(address(this), p.buy1, int256(p.amountIn), p.buy1 ? MIN_P : MAX_P, "");
@@ -126,11 +125,9 @@ contract LiqAddArb {
         // 3. sell in B
         activePool = p.poolB;
         IV3Pool(p.poolB).swap(address(this), !p.buy1, int256(got), p.buy1 ? MAX_P : MIN_P, "");
-        // 4. pull liquidity out of A
-        if (L > 0) {
-            IV3Pool(p.poolA).burn(lo, hi, L);
-            IV3Pool(p.poolA).collect(address(this), lo, hi, type(uint128).max, type(uint128).max);
-        }
+        // 4. pull our liquidity (plus the fees it earned) out of A and B
+        _remove(p.poolA, lo, hi, L);
+        _remove(p.poolB, loB, hiB, LB);
         // 5. square up in B: bring the NON-profit coin back to exactly zero, so all gain or loss
         //    lands in the profit coin (that is what is left after both loans are repaid)
         int256 d0 = int256(IERC20(t0).balanceOf(address(this))) - int256(s0);
@@ -151,6 +148,23 @@ contract LiqAddArb {
         if (d0 > 0) _tok(t0, abi.encodeCall(IERC20.transfer, (treasury, uint256(d0))));
         if (d1 > 0) _tok(t1, abi.encodeCall(IERC20.transfer, (treasury, uint256(d1))));
         activePool = address(0);
+    }
+
+    function _add(address pool, int24 width, uint256 pct)
+        internal
+        returns (int24 lo, int24 hi, uint128 L, uint256 a0, uint256 a1)
+    {
+        if (pct == 0) return (0, 0, 0, 0, 0);
+        (lo, hi) = _band(pool, width);
+        L = uint128(uint256(IV3Pool(pool).liquidity()) * pct / 100);
+        activePool = pool;
+        (a0, a1) = IV3Pool(pool).mint(address(this), lo, hi, L, "");
+    }
+
+    function _remove(address pool, int24 lo, int24 hi, uint128 L) internal {
+        if (L == 0) return;
+        IV3Pool(pool).burn(lo, hi, L);
+        IV3Pool(pool).collect(address(this), lo, hi, type(uint128).max, type(uint128).max);
     }
 
     function _band(address pool, int24 width) internal view returns (int24 lo, int24 hi) {
