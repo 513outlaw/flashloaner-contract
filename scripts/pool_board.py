@@ -28,7 +28,7 @@ import alldex as ad  # noqa: E402
 import price_sources as ps  # noqa: E402
 
 mw, log = g.mw, g.log
-SIZES = [float(x) for x in (os.environ.get("SIZES") or "1,2,5,10,15").split(",") if x.strip()]
+SIZES = [float(x) for x in (os.environ.get("SIZES") or "0.5,1,2,5,10,15").split(",") if x.strip()]
 # Biggest trade, in ETH (other coins: the same dollar value). Jason Dec 20: 0.75 ETH.
 MAX_ETH = float(os.environ.get("MAX_ETH") or 0.75)
 TOP_EXACT = int(os.environ.get("TOP_EXACT") or 5)
