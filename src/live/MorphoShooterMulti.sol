@@ -279,6 +279,7 @@ contract MorphoShooterMulti {
 
     function _swap(uint256 idx, Step memory s) private {
         uint256 amountIn = s.amountIn == 0 ? IERC20(s.tokenIn).balanceOf(address(this)) : s.amountIn;
+        if (amountIn == 0) return; // nothing to sell (all borrowers skipped): the profit check reports NoProfit(0, ..)
         uint256 before = IERC20(s.tokenOut).balanceOf(address(this));
         bool ethIn = s.native && s.tokenIn == WETH;
         bool ethOut = s.native && s.tokenOut == WETH;

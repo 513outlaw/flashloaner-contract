@@ -205,6 +205,14 @@ def decimals(t):
     return _dec[t]
 
 
+def amt_str(x, t):
+    """Human amount, or the raw integer when the token's decimals() cannot be read (never guessed)."""
+    try:
+        return f"{x / 10 ** decimals(t):,.4f}"
+    except Exception:
+        return f"{x} raw units"
+
+
 def price(t):  # Aave oracle, 8 decimals USD
     return int(call(ORACLE, "0xb3596f07" + a(t)), 16) / 1e8
 
@@ -419,8 +427,11 @@ def morpho_block(b):
     rates = {}
     try:
         for i, r in zip(rate_ids, multicall_try(rate_calls)):
-            if r:
-                rates[i] = words(r)[0]
+            rw = words(r) if r else []
+            if rw:
+                rates[i] = rw[0]
+            elif int(_mkt[i]["params"][3], 16) == 0:
+                rates[i] = 0                  # Morpho allows a zero IRM: no interest accrues
     except Exception as e:
         print("morpho irm read err", e)
     state = {}
@@ -463,7 +474,10 @@ def morpho_block(b):
             hf = max_borrow / borrowed if borrowed else 9e9
             loan = _mkt[i]["params"][0]
             p = usd_price(loan)
-            usd = borrowed / 10 ** decimals(loan) * p if p else None
+            try:
+                usd = borrowed / 10 ** decimals(loan) * p if p else None
+            except Exception:
+                usd = None                    # decimals unreadable: no USD value, still check HF
             if usd is not None and usd < MIN_DEBT:
                 continue
             checked += 1
@@ -528,7 +542,7 @@ def morpho_handle(mid, items, b):
     params = _mkt[mid]["params"]
     loan, coll = params[0], params[1]
     for u, hf, borrowed, usd in items:
-        print(f"!! block {b} MORPHO LIQUIDATABLE {u} HF {hf:.4f} debt {borrowed / 10 ** decimals(loan):,.4f} "
+        print(f"!! block {b} MORPHO LIQUIDATABLE {u} HF {hf:.4f} debt {amt_str(borrowed, loan)} "
               f"of loan token {loan} ({'$%s' % format(usd, ',.0f') if usd else 'no USD price'}) "
               f"collateral {coll} market {mid}")
     if not MORPHO_SHOOTER:
